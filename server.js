@@ -2009,7 +2009,7 @@ app.post('/sms/incoming', verifyTwilioRequest, async (req, res) => {
   }
 
   const match =
-    body.match(/^(YES|NO)\s+([a-zA-Z0-9]+)$/i) || body.match(/^(YES|NO)$/i);
+    body.match(/^(YES|NO)\s*([a-zA-Z0-9]+)$/i) || body.match(/^(YES|NO)$/i);
   if (!match) {
     return res.send('<Response><Message>Reply "YES [code]" to approve or "NO [code]" to deny a special.</Message></Response>');
   }
