@@ -79,6 +79,29 @@ async function expireStalePendingRequests() {
   }
 }
 
+// Cents of discount on one order. Clover stores flat discounts as a negative
+// `amount`, but percentage discounts (e.g. "Jamie 50%", "Waste/Promo" 100%)
+// carry only `percentage` — applied to the order's line-item subtotal, so
+// price it from the line items. Stacked percentages compound on what's left.
+function orderDiscountCents(order) {
+  const discounts = (order.discounts && order.discounts.elements) || [];
+  const lineItems = (order.lineItems && order.lineItems.elements) || [];
+  let remaining = lineItems.reduce((sum, li) => sum + (li.price || 0), 0);
+  let total = 0;
+  for (const d of discounts) {
+    let cents = 0;
+    if (typeof d.amount === 'number') {
+      cents = Math.abs(d.amount);
+    } else if (typeof d.percentage === 'number') {
+      cents = Math.round((remaining * d.percentage) / 100);
+    }
+    cents = Math.min(cents, remaining);
+    remaining -= cents;
+    total += cents;
+  }
+  return total;
+}
+
 // --- Daily report job: yesterday's sales + discounts, texted out ---
 async function sendDailyReport() {
   const [startMs, endMs] = getYesterdayRange();
@@ -89,14 +112,7 @@ async function sendDailyReport() {
 
   for (const order of orders) {
     totalSales += order.total || 0;
-    const discounts = (order.discounts && order.discounts.elements) || [];
-    for (const d of discounts) {
-      // Percentage discounts don't have a flat cent amount on the order
-      // object directly in every case — amount-based discounts do.
-      if (typeof d.amount === 'number') {
-        totalDiscounts += Math.abs(d.amount);
-      }
-    }
+    totalDiscounts += orderDiscountCents(order);
   }
 
   const dateLabel = new Date(startMs).toLocaleDateString('en-US');

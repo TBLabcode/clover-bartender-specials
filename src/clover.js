@@ -102,22 +102,58 @@ async function updateItemPrice(itemId, priceCents) {
   return res.data;
 }
 
-// Get orders within a time range (start/end are millisecond timestamps).
-// Expands line items and discounts so we can total both sales and discounts given.
+// Get orders within a time range (start/end are millisecond timestamps), each
+// with its line items (order.lineItems.elements) and discounts
+// (order.discounts.elements) attached.
+//
+// Two Clover quirks this works around: a range has to be sent as two separate
+// `filter` params (a single "a AND b" string is rejected with a 400), and
+// expand=discounts needs an API-token permission ours doesn't have (403
+// "Invalid permissions for expandable fields") — but the per-order
+// /discounts sub-resource is readable, so discounts are fetched that way.
+async function getWithRetry(url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await client.get(url);
+    } catch (err) {
+      const rateLimited = err.response && err.response.status === 429;
+      if (!rateLimited || attempt >= 4) throw err;
+      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+    }
+  }
+}
+
 async function getOrdersBetween(startMs, endMs) {
   if (DRY_RUN) {
     console.log(`[DRY RUN] Would fetch orders between ${startMs} and ${endMs}`);
     return [];
   }
 
-  const res = await client.get(`/v3/merchants/${merchantId}/orders`, {
-    params: {
-      filter: `clientCreatedTime>=${startMs} AND clientCreatedTime<${endMs}`,
-      expand: 'lineItems,discounts',
-      limit: 300,
-    },
-  });
-  return res.data.elements || [];
+  const PAGE_SIZE = 300;
+  const orders = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const params = new URLSearchParams();
+    params.append('filter', `clientCreatedTime>=${startMs}`);
+    params.append('filter', `clientCreatedTime<${endMs}`);
+    params.append('expand', 'lineItems');
+    params.append('limit', PAGE_SIZE);
+    params.append('offset', offset);
+    const res = await client.get(`/v3/merchants/${merchantId}/orders`, { params });
+    const page = res.data.elements || [];
+    orders.push(...page);
+    if (page.length < PAGE_SIZE) break;
+  }
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < orders.length; i += CONCURRENCY) {
+    await Promise.all(
+      orders.slice(i, i + CONCURRENCY).map(async (order) => {
+        const res = await getWithRetry(`/v3/merchants/${merchantId}/orders/${order.id}/discounts`);
+        order.discounts = { elements: res.data.elements || [] };
+      })
+    );
+  }
+  return orders;
 }
 
 // Get an item's current stock quantity. Returns 0 if the item has no stock
