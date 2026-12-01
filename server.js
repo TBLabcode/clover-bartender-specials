@@ -20,6 +20,7 @@ const scheduler = require('./src/scheduler');
 const auth = require('./src/auth');
 const social = require('./src/social');
 const receipt = require('./src/receipt');
+const { prepareReceiptImage } = require('./src/image');
 
 // Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22.
 const DRINKS_PER_750ML = 17;
@@ -215,6 +216,29 @@ const upload = multer({
     cb(null, file.mimetype === 'image/jpeg' || file.mimetype === 'image/png');
   },
 });
+
+// Receipt photos get their own upload handler (separate from the one above,
+// which also feeds Facebook/Instagram posts and must stay JPEG/PNG). Phones
+// send HEIC (iPhone) or WebP/AVIF (Android) and big 12-48MP files, so this
+// accepts any image, holds it in memory (never in the public uploads folder),
+// and src/image.js converts it to a normal JPEG before it's read.
+const receiptUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const looksLikeImage = file.mimetype.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|heif|avif|tiff?)$/i.test(file.originalname || '');
+    cb(null, looksLikeImage);
+  },
+});
+
+function receiptUploadMiddleware(req, res, next) {
+  receiptUpload.single('receipt')(req, res, (err) => {
+    if (!err) return next();
+    console.error('Receipt upload rejected:', err.code || err.message);
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? 'That photo is too large (25 MB max).' : "Couldn't upload that photo — try again.";
+    res.redirect('/inventory/new?error=' + encodeURIComponent(msg));
+  });
+}
 
 function shortId() {
   return crypto.randomBytes(3).toString('hex'); // e.g. "a1b2c3"
@@ -873,7 +897,7 @@ app.get('/inventory/new', requireManagerPermission('inventory'), (req, res) => {
           ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
           <form method="POST" action="/inventory/new" enctype="multipart/form-data" id="receiptForm">
             <label for="receipt">Receipt photo</label>
-            <input type="file" id="receipt" name="receipt" accept="image/jpeg,image/png" required />
+            <input type="file" id="receipt" name="receipt" accept="image/*,.heic,.heif" required />
 
             <button type="submit">Import Items</button>
           </form>
@@ -910,15 +934,13 @@ app.get('/inventory/new', requireManagerPermission('inventory'), (req, res) => {
 });
 
 // --- POST /inventory/new — extract line items, show an editable review screen ---
-app.post('/inventory/new', requireManagerPermission('inventory'), upload.single('receipt'), async (req, res) => {
+app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadMiddleware, async (req, res) => {
   if (!req.file) {
-    return res.redirect('/inventory/new?error=' + encodeURIComponent('Please attach a JPEG or PNG photo.'));
+    return res.redirect('/inventory/new?error=' + encodeURIComponent('Please attach a photo of the receipt.'));
   }
 
   try {
-    const imageBuffer = fs.readFileSync(req.file.path);
-    const mimeType = req.file.mimetype;
-    fs.unlink(req.file.path, () => {});
+    const { buffer: imageBuffer, mimeType } = await prepareReceiptImage(req.file.buffer);
 
     const lines = await receipt.extractReceiptLines(imageBuffer, mimeType);
     const items = await clover.getItems();
@@ -1106,12 +1128,16 @@ app.post('/inventory/new', requireManagerPermission('inventory'), upload.single(
       </html>
     `);
   } catch (err) {
-    fs.unlink(req.file.path, () => {});
+    // Logged so a failed receipt shows up in Render's logs, not just on screen.
+    const detail = err.response ? ` (HTTP ${err.response.status}: ${JSON.stringify(err.response.data).slice(0, 300)})` : '';
+    console.error(`Receipt import failed for ${req.actor && req.actor.name}: ${err.message}${detail}`);
     res.status(500).send(`
       <!DOCTYPE html>
-      <html><body><div class="card"><div class="error-banner">
-        Couldn't read that receipt: ${err.message}
-      </div></div></body></html>
+      <html><head><meta name="viewport" content="width=device-width, initial-scale=1" /><link rel="stylesheet" href="/style.css" /></head>
+      <body><div class="card"><div class="error-banner">
+        Couldn't read that receipt: ${escapeHtml(err.message)}
+      </div>
+      <p><a href="/inventory/new">Try again</a></p></div></body></html>
     `);
   }
 });
