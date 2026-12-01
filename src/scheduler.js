@@ -107,11 +107,14 @@ async function sendDailyReport() {
   const [startMs, endMs] = getYesterdayRange();
   const orders = await clover.getOrdersBetween(startMs, endMs);
 
-  let totalSales = 0;
+  // Gross sales = item prices before discounts and tax (Clover's own
+  // definition), from each order's line items.
+  let grossSales = 0;
   let totalDiscounts = 0;
 
   for (const order of orders) {
-    totalSales += order.total || 0;
+    const lineItems = (order.lineItems && order.lineItems.elements) || [];
+    grossSales += lineItems.reduce((sum, li) => sum + (li.price || 0), 0);
     totalDiscounts += orderDiscountCents(order);
   }
 
@@ -119,9 +122,8 @@ async function sendDailyReport() {
 
   await sms.notifyApprovers(
     `Sales report for ${dateLabel}:\n` +
-    `Orders: ${orders.length}\n` +
-    `Total sales: ${formatMoney(totalSales)}\n` +
-    `Total discounts given: ${formatMoney(totalDiscounts)}`
+    `Gross sales: ${formatMoney(grossSales)}\n` +
+    `Total discounts: ${formatMoney(totalDiscounts)}`
   );
 }
 
