@@ -5,6 +5,11 @@ const axios = require('axios');
 
 const DRY_RUN = process.env.RECEIPT_DRY_RUN === 'true';
 
+// Anthropic retires old models on a schedule (claude-sonnet-4-5 went away
+// 2026-11-30 and every receipt upload started failing with a 404), so the
+// model is overridable via RECEIPT_MODEL on Render without a code change.
+const RECEIPT_MODEL = process.env.RECEIPT_MODEL || 'claude-sonnet-5';
+
 const MOCK_LINES = [
   { name: 'GREY GOOSE 750', displayName: 'Grey Goose', code: 'GG750', sizeMl: 750, caseCount: null, unitsPerCase: null, count: 6 },
   { name: 'COORS LT 24PK CAN', displayName: 'Coors Light', code: '', sizeMl: null, rawSize: '24-pack cans', caseCount: 1, unitsPerCase: 24, count: 24 },
@@ -34,7 +39,7 @@ async function extractReceiptLines(imageBuffer, mimeType) {
   const response = await axios.post(
     'https://api.anthropic.com/v1/messages',
     {
-      model: 'claude-sonnet-4-5',
+      model: RECEIPT_MODEL,
       // 2048 was enough for a small receipt but silently truncated the JSON
       // array mid-object on a large one (e.g. a 25-line liquor order) before
       // it ever reached a closing "]" - the regex below then finds no valid
