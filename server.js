@@ -902,7 +902,7 @@ app.get('/inventory/new', requireManagerPermission('inventory'), (req, res) => {
           ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
           <form method="POST" action="/inventory/new" enctype="multipart/form-data" id="receiptForm">
             <label for="receipt">Receipt photo</label>
-            <input type="file" id="receipt" name="receipt" accept="image/*,.heic,.heif" required />
+            <input type="file" id="receipt" name="receipt" accept="image/*" required />
 
             <button type="submit">Import Items</button>
           </form>
