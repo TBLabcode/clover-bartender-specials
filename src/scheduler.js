@@ -14,14 +14,25 @@ function formatMoney(cents) {
 // until someone happens to try and hits the "already pending" error.
 const PENDING_REQUEST_TIMEOUT_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-// Returns [startMs, endMs] for "yesterday" (midnight to midnight),
-// based on the server's local timezone (set via process.env.TZ in server.js).
-function getYesterdayRange() {
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfYesterday = new Date(startOfToday);
-  startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-  return [startOfYesterday.getTime(), startOfToday.getTime()];
+// The bar closes after midnight, so a "day" for the sales report runs 9:00 AM
+// to 8:59 AM the next morning (end is exclusive: the report covers
+// [9:00:00 AM yesterday, 9:00:00 AM today)). Returns the most recent such
+// window that has fully finished, in the server's local timezone (set via
+// process.env.TZ in server.js).
+const BUSINESS_DAY_START_HOUR = 9;
+
+function getReportRange(now = new Date()) {
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), BUSINESS_DAY_START_HOUR);
+  if (now < end) end.setDate(end.getDate() - 1);
+  const start = new Date(end);
+  start.setDate(start.getDate() - 1);
+  return [start.getTime(), end.getTime()];
+}
+
+// "12/1 9am - 12/2 8:59am"
+function reportRangeLabel(startMs, endMs) {
+  const md = (ms) => new Date(ms).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' });
+  return `${md(startMs)} ${BUSINESS_DAY_START_HOUR}am - ${md(endMs)} ${BUSINESS_DAY_START_HOUR - 1}:59am`;
 }
 
 // --- 8am job: revert every active special back to its original price ---
@@ -124,9 +135,9 @@ function sumPayouts(cashEvents) {
     .reduce((sum, e) => sum + Math.abs(e.amountChange), 0);
 }
 
-// --- Daily report job: yesterday's sales + discounts, texted out ---
+// --- Daily report job: the last finished 9am-9am business day, texted out ---
 async function sendDailyReport() {
-  const [startMs, endMs] = getYesterdayRange();
+  const [startMs, endMs] = getReportRange();
   const orders = await clover.getOrdersBetween(startMs, endMs);
 
   // Gross sales = item prices before discounts and tax (Clover's own
@@ -140,7 +151,7 @@ async function sendDailyReport() {
     totalDiscounts += orderDiscountCents(order);
   }
 
-  const dateLabel = new Date(startMs).toLocaleDateString('en-US');
+  const dateLabel = reportRangeLabel(startMs, endMs);
 
   // Tips/cash come from payment data and payouts from cash-drawer events,
   // both needing the report key. Each is fetched separately so one failing
@@ -189,8 +200,9 @@ function start() {
     );
   }, { timezone: tz });
 
-  // 6:00 AM every day — send the previous day's sales report
-  cron.schedule('0 6 * * *', () => {
+  // 9:00 AM every day — send the sales report for the business day that just
+  // ended (yesterday 9:00 AM through 8:59 AM today)
+  cron.schedule('0 9 * * *', () => {
     sendDailyReport().catch((err) =>
       console.error('Error sending daily report:', err.message)
     );
@@ -199,4 +211,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel };
