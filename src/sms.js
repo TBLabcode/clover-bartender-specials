@@ -10,6 +10,17 @@ const DRY_RUN = process.env.TWILIO_DRY_RUN === 'true';
 // bartender can't even get past login until they've re-accepted.
 const SMS_CONSENT_VERSION = 2;
 
+// REQUIRE_IN_APP_CONSENT=true: on top of the owner's verbal script, each
+// bartender must also confirm the consent text on the in-app screen once
+// before they can use the app or receive shift texts. Off by default so a
+// venue whose campaign registered verbal-only consent keeps working as-is.
+const REQUIRE_IN_APP_CONSENT = process.env.REQUIRE_IN_APP_CONSENT === 'true';
+
+function hasCurrentConsent(bartender) {
+  if ((bartender.smsConsentVersion || 0) < SMS_CONSENT_VERSION) return false;
+  return !REQUIRE_IN_APP_CONSENT || !!bartender.inAppConsentAt;
+}
+
 // Skip constructing the real client in dry-run mode — avoids validating
 // Twilio credentials that may not be filled in yet.
 const client = DRY_RUN ? null : twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
@@ -140,14 +151,24 @@ async function notifyOwnersShift(body) {
 // bartenders who are getting their own personalized text instead (e.g. the
 // one giving up the shift, or the one who just claimed it).
 async function notifyBartendersShift(body, excludeBartenderIds = []) {
-  const bartenderNumbers = db.getBartenders()
-    .filter((b) => !excludeBartenderIds.includes(b.id) && (b.smsConsentVersion || 0) >= SMS_CONSENT_VERSION)
+  return notifyStaffShift(body, (b) => !b.fillIn, excludeBartenderIds);
+}
+
+// Same as notifyBartendersShift, but to the fill-in list only — used when a
+// coverage request has gone unclaimed by the regular bartenders.
+async function notifyFillInsShift(body, excludeBartenderIds = []) {
+  return notifyStaffShift(body, (b) => !!b.fillIn, excludeBartenderIds);
+}
+
+async function notifyStaffShift(body, include, excludeBartenderIds) {
+  const numbers = db.getBartenders()
+    .filter((b) => include(b) && !excludeBartenderIds.includes(b.id) && hasCurrentConsent(b))
     .map((b) => `+1${b.phone}`);
-  const results = await Promise.allSettled(bartenderNumbers.map((num) => sendShiftText(num, body)));
+  const results = await Promise.allSettled(numbers.map((num) => sendShiftText(num, body)));
 
   const failures = results.filter((r) => r.status === 'rejected');
   if (failures.length > 0) {
-    failures.forEach((f) => console.error('Failed to text a bartender about a shift:', f.reason.message));
+    failures.forEach((f) => console.error('Failed to text staff about a shift:', f.reason.message));
   }
 
   return results;
@@ -162,6 +183,8 @@ module.exports = {
   notifyOwners,
   notifyOwnersShift,
   notifyBartendersShift,
+  notifyFillInsShift,
+  hasCurrentConsent,
   approverNumbers,
   SMS_CONSENT_VERSION,
 };

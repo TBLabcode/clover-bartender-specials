@@ -130,6 +130,21 @@ function setBartenderConsentVersion(id, version) {
   if (!bartender) return null;
   bartender.smsConsentVersion = version;
   bartender.consentAcceptedAt = Date.now();
+  // Only called from the in-app consent screen, so this also records that
+  // the bartender confirmed the script themselves (see REQUIRE_IN_APP_CONSENT).
+  bartender.inAppConsentAt = Date.now();
+  writeDb(data);
+  return bartender;
+}
+
+// Fill-in staff aren't on the weekly schedule and don't get the first round
+// of shift-coverage texts; they're texted only when a request goes unclaimed
+// (see runCoverageEscalation in server.js).
+function setBartenderFillIn(id, fillIn) {
+  const data = readDb();
+  const bartender = data.bartenders.find((b) => b.id === id);
+  if (!bartender) return null;
+  bartender.fillIn = !!fillIn;
   writeDb(data);
   return bartender;
 }
@@ -386,6 +401,7 @@ module.exports = {
   getBartenders,
   findBartenderByPhone,
   setBartenderConsentVersion,
+  setBartenderFillIn,
   normalizeAllBartenderPhones,
   MANAGER_PERMISSION_KEYS,
   setBartenderManagerPermissions,

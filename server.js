@@ -355,7 +355,7 @@ function requireBartenderAuth(req, res, next) {
 // the current SMS consent script yet (added before it changed, or never
 // stamped at all). Must run after requireBartenderAuth.
 function requireCurrentConsent(req, res, next) {
-  if ((req.bartender.smsConsentVersion || 0) >= SMS_CONSENT_VERSION) return next();
+  if (sms.hasCurrentConsent(req.bartender)) return next();
   res.redirect('/consent');
 }
 
@@ -1476,10 +1476,14 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
       return `
         <li class="bartender-row">
           <div>
-            <strong>${b.name}</strong>${isManager ? ` <span class="subtitle">(Manager: ${grantedLabels.join(', ')})</span>` : ''}
+            <strong>${b.name}</strong>${b.fillIn ? ' <span class="subtitle">(Fill-in)</span>' : ''}${isManager ? ` <span class="subtitle">(Manager: ${grantedLabels.join(', ')})</span>` : ''}
             <div class="subtitle">${b.phone}</div>
           </div>
           <div class="manager-row-actions">
+            <form method="POST" action="/admin/bartenders/${b.id}/fill-in">
+              <input type="hidden" name="fillIn" value="${b.fillIn ? '' : '1'}" />
+              <button type="submit" class="secondary-btn">${b.fillIn ? 'Move to regular' : 'Make fill-in'}</button>
+            </form>
             ${managerToggleButtonHtml(isManager)}
             <form method="POST" action="/admin/bartenders/${b.id}/delete">
               <button type="submit" class="danger">Remove</button>
@@ -1528,6 +1532,11 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
 
           <label for="passcode">Passcode</label>
           <input type="password" id="passcode" name="passcode" inputmode="numeric" required />
+
+          <label class="permission-checkbox">
+            <input type="checkbox" name="fillIn" value="1" />
+            Fill-in only — not on the weekly schedule; texted when a shift goes unclaimed for ${COVERAGE_ESCALATE_AFTER_HOURS} hours
+          </label>
 
           ${managerToggleButtonHtml(false)}
           <div class="permissions-form manager-permissions" style="display:none;">
@@ -1578,6 +1587,7 @@ app.post('/admin/bartenders', requireManagerPermission('bartenders'), (req, res)
       bartenders: !!req.body.bartenders,
       schedule: !!req.body.schedule,
     },
+    fillIn: !!req.body.fillIn,
     // Owner reads the current script live when adding them, so no /consent gate needed.
     smsConsentVersion: SMS_CONSENT_VERSION,
     consentAcceptedAt: Date.now(),
@@ -1592,6 +1602,11 @@ app.post('/admin/bartenders/:id/permissions', requireManagerPermission('bartende
     bartenders: !!req.body.bartenders,
     schedule: !!req.body.schedule,
   });
+  res.redirect('/admin/bartenders');
+});
+
+app.post('/admin/bartenders/:id/fill-in', requireManagerPermission('bartenders'), (req, res) => {
+  db.setBartenderFillIn(req.params.id, !!req.body.fillIn);
   res.redirect('/admin/bartenders');
 });
 
@@ -1668,13 +1683,13 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
 
   const optionsHtml = (selectedId) =>
     `<option value="">— unassigned —</option>` +
-    bartenders.map((b) => `<option value="${b.id}"${b.id === selectedId ? ' selected' : ''}>${b.name}</option>`).join('');
+    bartenders.filter((b) => !b.fillIn || b.id === selectedId).map((b) => `<option value="${b.id}"${b.id === selectedId ? ' selected' : ''}>${b.name}</option>`).join('');
 
   const alt = db.getScheduleAlt();
   const altOptionsHtml = (selectedId) =>
     `<option value=""${!selectedId ? ' selected' : ''}>Same as Week A</option>` +
     `<option value="none"${selectedId === 'none' ? ' selected' : ''}>— nobody works this week —</option>` +
-    bartenders.map((b) => `<option value="${b.id}"${b.id === selectedId ? ' selected' : ''}>${b.name}</option>`).join('');
+    bartenders.filter((b) => !b.fillIn || b.id === selectedId).map((b) => `<option value="${b.id}"${b.id === selectedId ? ' selected' : ''}>${b.name}</option>`).join('');
 
   const rowsHtml = db.DAYS.map((day) => `
     <div class="schedule-day">
@@ -2003,7 +2018,9 @@ app.get('/shifts', requireBartenderAuth, requireCurrentConsent, (req, res) => {
             </form>
           </div>`;
       }).join('')
-    : '<p class="subtitle">You have no shifts on the schedule yet — check with an owner.</p>';
+    : req.bartender.fillIn
+      ? `<p class="subtitle">You're on the fill-in list. When a shift goes unclaimed, you'll get a text — reply YES with the code to take it.</p>`
+      : '<p class="subtitle">You have no shifts on the schedule yet — check with an owner.</p>';
 
   res.send(`
     <!DOCTYPE html>
@@ -2238,6 +2255,9 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
 
     const settledMessage = `${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) is now covered by ${request.claimedByName}, approved by an owner.`;
     await sms.notifyBartendersShift(settledMessage, [request.bartenderId, request.claimedByBartenderId]);
+    if (request.escalatedAt) {
+      await sms.notifyFillInsShift(settledMessage, [request.bartenderId, request.claimedByBartenderId]);
+    }
     if (request.bartenderPhone) await sms.sendShiftText(request.bartenderPhone, settledMessage);
     if (request.claimedByPhone) {
       await sms.sendShiftText(
@@ -2252,6 +2272,63 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   // Unrecognized number — ignore silently.
   res.send('<Response></Response>');
 });
+
+// --- Fill-in list escalation ---
+// A coverage request nobody has claimed goes to the fill-in list after
+// COVERAGE_ESCALATE_AFTER_HOURS, or once the shift is FILL_IN_CUTOFF_HOURS
+// away, whichever comes first (so a same-day request doesn't wait a full day).
+// If it's still unclaimed OWNER_ALERT_HOURS before the shift, owners get a
+// heads-up. Runs on its own timer, independent of the POS scheduler (which
+// is off when POS_PROVIDER=none).
+const COVERAGE_ESCALATE_AFTER_HOURS = 24;
+const FILL_IN_CUTOFF_HOURS = 12;
+const OWNER_ALERT_HOURS = 4;
+const HOUR_MS = 60 * 60 * 1000;
+const COVERAGE_CHECK_INTERVAL_MS = Number(process.env.COVERAGE_CHECK_INTERVAL_MS) || 15 * 60 * 1000;
+
+// When each shift starts, in local hours (13.5 = 1:30pm). Override per venue
+// with SHIFT_START_HOURS, e.g. {"day":13,"night":19,"lateNight":21}.
+let shiftStartOverrides = {};
+try { shiftStartOverrides = JSON.parse(process.env.SHIFT_START_HOURS || '{}'); } catch (err) { /* ignore bad JSON */ }
+const SHIFT_START_HOURS = { day: 13, night: 19, lateNight: 21, allDay: 11, ...shiftStartOverrides };
+
+function shiftStartMs(request) {
+  const hours = SHIFT_START_HOURS[request.shiftType] !== undefined
+    ? SHIFT_START_HOURS[request.shiftType]
+    : Math.min(...slotsCoveredBy(request.shiftType).map((slot) => SHIFT_START_HOURS[slot] ?? 0));
+  return parseDateKey(request.date).getTime() + hours * HOUR_MS;
+}
+
+async function runCoverageEscalation(now = Date.now()) {
+  const open = db.getCoverageRequests().filter((r) => r.status === 'open' && r.date);
+  for (const request of open) {
+    const start = shiftStartMs(request);
+    if (now >= start) continue; // shift already started — nothing useful to send
+
+    const label = `${request.dateLabel} (${SHIFT_LABELS[request.shiftType]})`;
+
+    if (!request.escalatedAt &&
+        (now >= request.createdAt + COVERAGE_ESCALATE_AFTER_HOURS * HOUR_MS || now >= start - FILL_IN_CUTOFF_HOURS * HOUR_MS)) {
+      db.updateCoverageRequest(request.id, { escalatedAt: now });
+      await sms.notifyFillInsShift(
+        `${request.bartenderName}'s ${label} still needs coverage. Would you like this shift? ` +
+        `Reply YES ${request.id} to take it. Reply STOP to opt out.`,
+        [request.bartenderId]
+      );
+    }
+
+    if (!request.ownerAlertedAt && now >= start - OWNER_ALERT_HOURS * HOUR_MS) {
+      db.updateCoverageRequest(request.id, { ownerAlertedAt: now });
+      await sms.notifyOwnersShift(`${request.bartenderName}'s ${label} still has no coverage. Nobody has claimed it.`);
+    }
+  }
+}
+
+function startCoverageEscalation() {
+  const tick = () => runCoverageEscalation().catch((err) => console.error('Coverage escalation failed:', err.message));
+  tick();
+  setInterval(tick, COVERAGE_CHECK_INTERVAL_MS);
+}
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
@@ -2271,4 +2348,5 @@ app.listen(PORT, () => {
     console.log('TWILIO_DRY_RUN: Twilio texts are logged, not sent for real.');
   }
   scheduler.start();
+  startCoverageEscalation();
 });
