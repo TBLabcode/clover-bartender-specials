@@ -1946,8 +1946,11 @@ function calendarBodyHtml(weeks) {
       if (shiftType === 'lateNight' && !shiftDayLimits.lateNight && !regularId && !overrideId) return '';
       if (overrideId) {
         const overrideName = nameById.get(overrideId) || 'Unknown';
-        const coveringNote = regularName && regularName !== overrideName ? ` (covering for ${regularName})` : '';
-        return `<p class="subtitle">${SHIFT_LABELS[shiftType]}: ${overrideName}${coveringNote}</p>`;
+        // "Stephen Long being covered by Bob", so everyone can see the swap.
+        const who = regularName && regularName !== overrideName
+          ? `${regularName} being covered by <strong>${overrideName}</strong>`
+          : overrideName;
+        return `<p class="subtitle">${SHIFT_LABELS[shiftType]}: ${who}</p>`;
       }
       return `<p class="subtitle">${SHIFT_LABELS[shiftType]}: ${regularName || '— unassigned —'}</p>`;
     }).join('');
