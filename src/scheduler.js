@@ -161,11 +161,11 @@ async function sendDailyReport() {
   try {
     const { cardTips, cashSales } = summarizePayments(await clover.getPaymentsBetween(startMs, endMs));
     cardTipsLine = `Credit card tips: ${formatMoney(cardTips)}`;
-    cashSalesLine = `Total cash sales: ${formatMoney(cashSales)}`;
+    cashSalesLine = `Cash collected: ${formatMoney(cashSales)}`;
   } catch (err) {
     console.error('Daily report: could not read payments:', err.message);
     cardTipsLine = 'Credit card tips: unavailable';
-    cashSalesLine = 'Total cash sales: unavailable';
+    cashSalesLine = 'Cash collected: unavailable';
   }
 
   let payoutsLine;
