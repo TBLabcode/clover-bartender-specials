@@ -1673,6 +1673,19 @@ function dayRotates(day) {
   return !!ROTATION_ANCHOR && (ROTATION_DAYS.length === 0 || ROTATION_DAYS.includes(day));
 }
 
+// Shifts that only run on some days, e.g. {"lateNight":["friday","saturday"]}.
+// A shift type not listed runs every day. Days a shift doesn't run get no
+// dropdown on the schedule page and never count as anyone's shift.
+let shiftDayLimits = {};
+try { shiftDayLimits = JSON.parse(process.env.SHIFT_DAYS || '{}'); } catch (err) { /* ignore bad JSON */ }
+function shiftRunsOn(shiftType, day) {
+  const days = shiftDayLimits[shiftType];
+  return !Array.isArray(days) || days.map((d) => String(d).trim().toLowerCase()).includes(day);
+}
+function shiftTypesFor(day) {
+  return db.SHIFT_TYPES.filter((t) => shiftRunsOn(t, day));
+}
+
 function loadRoster() {
   return { schedule: db.getSchedule(), alt: db.getScheduleAlt() };
 }
@@ -1680,6 +1693,7 @@ function loadRoster() {
 // Who the recurring roster has on a slot on a specific date, before any
 // one-off coverage swap is layered on top.
 function regularBartenderId(roster, day, shiftType, date) {
+  if (!shiftRunsOn(shiftType, day)) return null;
   const weekA = (roster.schedule[day] || {})[shiftType] || null;
   if (!dayRotates(day) || !isWeekB(date)) return weekA;
   const weekB = (roster.alt[day] || {})[shiftType];
@@ -1705,7 +1719,7 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
   const rowsHtml = db.DAYS.map((day) => `
     <div class="schedule-day">
       <h2>${DAY_LABELS[day]}</h2>
-      ${db.SHIFT_TYPES.map((shiftType) => `
+      ${shiftTypesFor(day).map((shiftType) => `
         <label for="${day}-${shiftType}">${SHIFT_LABELS[shiftType]}${dayRotates(day) ? ' — Week A' : ''}</label>
         <select id="${day}-${shiftType}" name="${day}-${shiftType}">
           ${optionsHtml(schedule[day][shiftType])}
@@ -1751,7 +1765,8 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
 app.post('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
   for (const day of db.DAYS) {
     for (const shiftType of db.SHIFT_TYPES) {
-      const bartenderId = req.body[`${day}-${shiftType}`] || null;
+      // A shift that doesn't run this day is cleared, not left with an old name.
+      const bartenderId = shiftRunsOn(shiftType, day) ? (req.body[`${day}-${shiftType}`] || null) : null;
       db.setScheduleSlot(day, shiftType, bartenderId);
       // Days that don't rotate get their Week B cleared, so a leftover entry
       // can't resurface if ROTATION_DAYS is widened later.
@@ -1876,13 +1891,15 @@ function calendarBodyHtml(weeks) {
     // db.setScheduleOverride, set in /sms/shift-incoming's owner-approval
     // branch) without touching the recurring weekly schedule below it.
     const dateOverrides = overrides[dateKeyOf(date)] || {};
-    const rows = db.SHIFT_TYPES.map((shiftType) => {
+    const rows = shiftTypesFor(day).map((shiftType) => {
       const regularId = regularBartenderId(roster, day, shiftType, date);
       const regularName = regularId ? (nameById.get(regularId) || 'Unknown') : null;
       const overrideId = dateOverrides[shiftType];
       // Late night only exists on the busy nights — don't list it as
       // "unassigned" on the days nobody works it.
-      if (shiftType === 'lateNight' && !regularId && !overrideId) return '';
+      // With SHIFT_DAYS limiting it, an empty late night on its own days is
+      // a real gap worth showing as unassigned.
+      if (shiftType === 'lateNight' && !shiftDayLimits.lateNight && !regularId && !overrideId) return '';
       if (overrideId) {
         const overrideName = nameById.get(overrideId) || 'Unknown';
         const coveringNote = regularName && regularName !== overrideName ? ` (covering for ${regularName})` : '';
@@ -1985,7 +2002,7 @@ app.get('/shifts', requireBartenderAuth, requireCurrentConsent, (req, res) => {
   for (const day of db.DAYS) {
     const groups = new Map();
     for (const date of occurrencesOf(day, SHIFT_LOOKAHEAD_WEEKS)) {
-      const held = db.SHIFT_TYPES.filter((t) => regularBartenderId(roster, day, t, date) === req.bartender.id);
+      const held = shiftTypesFor(day).filter((t) => regularBartenderId(roster, day, t, date) === req.bartender.id);
       if (!held.length) continue;
       const key = held.join(',');
       if (!groups.has(key)) groups.set(key, { shiftTypes: held, dates: [] });
@@ -2082,7 +2099,7 @@ app.post('/shifts/cover', requireBartenderAuth, requireCurrentConsent, async (re
 
   const roster = loadRoster();
   const dateObj = parseDateKey(date);
-  const myShiftTypesThatDay = db.SHIFT_TYPES.filter((t) => regularBartenderId(roster, day, t, dateObj) === req.bartender.id);
+  const myShiftTypesThatDay = shiftTypesFor(day).filter((t) => regularBartenderId(roster, day, t, dateObj) === req.bartender.id);
   const requestedSlots = slotsCoveredBy(shiftType);
   const myCoveredSlots = coveredSlots(myShiftTypesThatDay);
   const mine = requestedSlots.every((slot) => myCoveredSlots.has(slot));
