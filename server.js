@@ -153,6 +153,23 @@ app.set('trust proxy', 2);
 app.use(express.urlencoded({ extended: false })); // form submissions + Twilio webhook
 app.use(express.static(path.join(__dirname, 'public')));
 
+// VENUE_NAME (e.g. "Duck & Dive Pub") is shown at the top of every app page,
+// so staff who work at more than one bar can tell at a glance which bar's
+// app they're in. Unset = no banner.
+const VENUE_NAME = (process.env.VENUE_NAME || '').trim();
+if (VENUE_NAME) {
+  app.use((req, res, next) => {
+    const send = res.send.bind(res);
+    res.send = (body) => {
+      if (typeof body === 'string' && body.includes('<div class="card">')) {
+        body = body.replace('<div class="card">', `<div class="card">\n<div class="venue-name">${escapeHtml(VENUE_NAME)}</div>`);
+      }
+      return send(body);
+    };
+    next();
+  });
+}
+
 // Confirms an incoming /sms/* request actually came from Twilio (checks its
 // cryptographic signature against our auth token, the exact URL, and the
 // posted params) rather than trusting whatever "From" number is in the body
