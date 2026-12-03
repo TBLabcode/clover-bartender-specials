@@ -102,6 +102,20 @@ function orderDiscountCents(order) {
   return total;
 }
 
+// Card tips and cash sales from a day's payments. Only successful payments
+// count. "Credit card tips" covers credit AND debit (both are card tips).
+function summarizePayments(payments) {
+  let cardTips = 0;
+  let cashSales = 0;
+  for (const p of payments) {
+    if (p.result !== 'SUCCESS') continue;
+    const tender = (p.tender && p.tender.labelKey) || '';
+    if (tender === 'com.clover.tender.cash') cashSales += p.amount || 0;
+    else if (tender === 'com.clover.tender.credit_card' || tender === 'com.clover.tender.debit_card') cardTips += p.tipAmount || 0;
+  }
+  return { cardTips, cashSales };
+}
+
 // --- Daily report job: yesterday's sales + discounts, texted out ---
 async function sendDailyReport() {
   const [startMs, endMs] = getYesterdayRange();
@@ -120,10 +134,24 @@ async function sendDailyReport() {
 
   const dateLabel = new Date(startMs).toLocaleDateString('en-US');
 
+  // Tips/cash come from payment data, which needs the report key. If that
+  // call fails, send what we do know and say why, not a wrong number.
+  let paymentLines;
+  try {
+    const { cardTips, cashSales } = summarizePayments(await clover.getPaymentsBetween(startMs, endMs));
+    paymentLines =
+      `Credit card tips: ${formatMoney(cardTips)}\n` +
+      `Total cash sales: ${formatMoney(cashSales)}`;
+  } catch (err) {
+    console.error('Daily report: could not read payments:', err.message);
+    paymentLines = 'Tips and cash sales unavailable (Clover payments access failed).';
+  }
+
   await sms.notifyApprovers(
     `Sales report for ${dateLabel}:\n` +
     `Gross sales: ${formatMoney(grossSales)}\n` +
-    `Total discounts: ${formatMoney(totalDiscounts)}`
+    `Total discounts: ${formatMoney(totalDiscounts)}\n` +
+    paymentLines
   );
 }
 

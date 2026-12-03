@@ -156,6 +156,55 @@ async function getOrdersBetween(startMs, endMs) {
   return orders;
 }
 
+// Payments (tips, cash vs card) need Payments-read permission, which the main
+// inventory key deliberately doesn't have. The daily report uses a separate
+// read-only key (CLOVER_REPORT_API_TOKEN: Orders + Payments read), falling
+// back to the main key — which then 401s, and the report leaves those lines
+// out rather than printing wrong numbers.
+const reportClient = axios.create({
+  baseURL: process.env.CLOVER_BASE_URL,
+  headers: {
+    Authorization: `Bearer ${process.env.CLOVER_REPORT_API_TOKEN || process.env.CLOVER_API_TOKEN}`,
+    'User-Agent': 'clover-bartender-specials/1.0',
+  },
+});
+
+// Get payments created within a time range, each with its tender expanded
+// (payment.tender.labelKey is e.g. "com.clover.tender.cash" or
+// ".credit_card"). tipAmount is separate from amount.
+async function getPaymentsBetween(startMs, endMs) {
+  if (DRY_RUN) {
+    console.log(`[DRY RUN] Would fetch payments between ${startMs} and ${endMs}`);
+    return [];
+  }
+
+  const PAGE_SIZE = 1000;
+  const payments = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const params = new URLSearchParams();
+    params.append('filter', `createdTime>=${startMs}`);
+    params.append('filter', `createdTime<${endMs}`);
+    params.append('expand', 'tender');
+    params.append('limit', PAGE_SIZE);
+    params.append('offset', offset);
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await reportClient.get(`/v3/merchants/${merchantId}/payments`, { params });
+        break;
+      } catch (err) {
+        const rateLimited = err.response && err.response.status === 429;
+        if (!rateLimited || attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+      }
+    }
+    const page = res.data.elements || [];
+    payments.push(...page);
+    if (page.length < PAGE_SIZE) break;
+  }
+  return payments;
+}
+
 // Get an item's current stock quantity. Returns 0 if the item has no stock
 // record yet (Clover 404s until a quantity has been set at least once).
 async function getItemStock(itemId) {
@@ -193,6 +242,7 @@ module.exports = {
   createItem,
   updateItemPrice,
   getOrdersBetween,
+  getPaymentsBetween,
   getItemStock,
   addToItemStock,
 };
