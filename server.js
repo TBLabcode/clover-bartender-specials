@@ -553,6 +553,7 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         ${POS_ENABLED ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
         <a href="/social/new" class="menu-link">Make a Social Post</a>
         <a href="/shifts" class="menu-link">Get Shift Covered</a>
+        <a href="/calendar" class="menu-link">Calendar</a>
         ${POS_ENABLED && perms.inventory ? '<a href="/inventory/new" class="menu-link">Upload Inventory</a>' : ''}
         ${perms.bartenders ? '<a href="/admin/bartenders" class="menu-link">Add/Delete Bartenders</a>' : ''}
         ${perms.schedule ? '<a href="/admin/schedule" class="menu-link">Change Schedule</a>' : ''}
