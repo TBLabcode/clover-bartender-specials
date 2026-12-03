@@ -437,7 +437,7 @@ app.get('/login', (req, res) => {
     <body>
       <div class="card">
         <h1>Sign in</h1>
-        <p class="subtitle">Enter your phone number and passcode to submit specials.</p>
+        <p class="subtitle">Enter your phone number and passcode to ${POS_ENABLED ? 'submit specials' : 'see your shifts and swap coverage'}.</p>
         ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
         <form method="POST" action="/login">
           <label for="phone">Phone number</label>
