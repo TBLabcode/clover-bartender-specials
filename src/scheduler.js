@@ -116,6 +116,14 @@ function summarizePayments(payments) {
   return { cardTips, cashSales };
 }
 
+// Cash taken out of the register: the negative ADJUSTMENT cash events
+// (positive ones are drawer opening counts / cash put in).
+function sumPayouts(cashEvents) {
+  return cashEvents
+    .filter((e) => e.type === 'ADJUSTMENT' && (e.amountChange || 0) < 0)
+    .reduce((sum, e) => sum + Math.abs(e.amountChange), 0);
+}
+
 // --- Daily report job: yesterday's sales + discounts, texted out ---
 async function sendDailyReport() {
   const [startMs, endMs] = getYesterdayRange();
@@ -134,24 +142,36 @@ async function sendDailyReport() {
 
   const dateLabel = new Date(startMs).toLocaleDateString('en-US');
 
-  // Tips/cash come from payment data, which needs the report key. If that
-  // call fails, send what we do know and say why, not a wrong number.
-  let paymentLines;
+  // Tips/cash come from payment data and payouts from cash-drawer events,
+  // both needing the report key. Each is fetched separately so one failing
+  // doesn't hide the other; a failed one says so instead of a wrong number.
+  let cardTipsLine;
+  let cashSalesLine;
   try {
     const { cardTips, cashSales } = summarizePayments(await clover.getPaymentsBetween(startMs, endMs));
-    paymentLines =
-      `Credit card tips: ${formatMoney(cardTips)}\n` +
-      `Total cash sales: ${formatMoney(cashSales)}`;
+    cardTipsLine = `Credit card tips: ${formatMoney(cardTips)}`;
+    cashSalesLine = `Total cash sales: ${formatMoney(cashSales)}`;
   } catch (err) {
     console.error('Daily report: could not read payments:', err.message);
-    paymentLines = 'Tips and cash sales unavailable (Clover payments access failed).';
+    cardTipsLine = 'Credit card tips: unavailable';
+    cashSalesLine = 'Total cash sales: unavailable';
+  }
+
+  let payoutsLine;
+  try {
+    payoutsLine = `Payouts: ${formatMoney(sumPayouts(await clover.getCashEventsBetween(startMs, endMs)))}`;
+  } catch (err) {
+    console.error('Daily report: could not read cash events:', err.message);
+    payoutsLine = 'Payouts: unavailable';
   }
 
   await sms.notifyApprovers(
     `Sales report for ${dateLabel}:\n` +
     `Gross sales: ${formatMoney(grossSales)}\n` +
+    `${cardTipsLine}\n` +
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
-    paymentLines
+    `${cashSalesLine}\n` +
+    payoutsLine
   );
 }
 

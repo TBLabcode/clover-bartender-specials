@@ -205,6 +205,43 @@ async function getPaymentsBetween(startMs, endMs) {
   return payments;
 }
 
+// Cash drawer events within a time range (needs the report key to have
+// Employees-read; Clover returns 401 for cash_events without it). Event
+// types seen: TRANSACTION (cash sales/refunds) and ADJUSTMENT — a drawer
+// "Open" count is a positive ADJUSTMENT, a register pay-out is a NEGATIVE
+// one with a free-text note ("Shift", "Tacos, supplies", ...).
+async function getCashEventsBetween(startMs, endMs) {
+  if (DRY_RUN) {
+    console.log(`[DRY RUN] Would fetch cash events between ${startMs} and ${endMs}`);
+    return [];
+  }
+
+  const PAGE_SIZE = 1000;
+  const events = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const params = new URLSearchParams();
+    params.append('filter', `timestamp>=${startMs}`);
+    params.append('filter', `timestamp<${endMs}`);
+    params.append('limit', PAGE_SIZE);
+    params.append('offset', offset);
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await reportClient.get(`/v3/merchants/${merchantId}/cash_events`, { params });
+        break;
+      } catch (err) {
+        const rateLimited = err.response && err.response.status === 429;
+        if (!rateLimited || attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+      }
+    }
+    const page = res.data.elements || [];
+    events.push(...page);
+    if (page.length < PAGE_SIZE) break;
+  }
+  return events;
+}
+
 // Get an item's current stock quantity. Returns 0 if the item has no stock
 // record yet (Clover 404s until a quantity has been set at least once).
 async function getItemStock(itemId) {
@@ -243,6 +280,7 @@ module.exports = {
   updateItemPrice,
   getOrdersBetween,
   getPaymentsBetween,
+  getCashEventsBetween,
   getItemStock,
   addToItemStock,
 };
