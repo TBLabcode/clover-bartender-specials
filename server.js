@@ -1662,15 +1662,27 @@ function isWeekB(date) {
   return Math.abs(weeks) % 2 === 1;
 }
 
-// Which weekdays actually alternate Week A / Week B, e.g. "friday,saturday".
-// Unset = every day can alternate (the original behavior). Other days always
-// use the Week A person, and the schedule page hides their Week B dropdowns.
+// Which shifts actually alternate Week A / Week B. Each entry is a weekday
+// (every shift that day) or weekday:shiftType (just that one shift), e.g.
+// "friday,saturday,sunday:day". Unset = everything can alternate (the
+// original behavior). Anything else always uses the Week A person, and the
+// schedule page hides its Week B dropdown.
 const ROTATION_DAYS = (process.env.ROTATION_DAYS || '')
   .split(',')
-  .map((d) => d.trim().toLowerCase())
-  .filter((d) => db.DAYS.includes(d));
-function dayRotates(day) {
-  return !!ROTATION_ANCHOR && (ROTATION_DAYS.length === 0 || ROTATION_DAYS.includes(day));
+  .map((entry) => {
+    const [day, shiftType] = entry.trim().split(':').map((s) => s.trim());
+    return { day: (day || '').toLowerCase(), shiftType: shiftType || null };
+  })
+  .filter((r) => db.DAYS.includes(r.day));
+function shiftRotates(day, shiftType) {
+  if (!ROTATION_ANCHOR) return false;
+  if (ROTATION_DAYS.length === 0) return true;
+  return ROTATION_DAYS.some((r) => r.day === day && (!r.shiftType || r.shiftType === shiftType));
+}
+function rotationSummary() {
+  return ROTATION_DAYS
+    .map((r) => DAY_LABELS[r.day] + (r.shiftType ? ` ${SHIFT_LABELS[r.shiftType] || r.shiftType}` : ''))
+    .join(', ');
 }
 
 // Shifts that only run on some days, e.g. {"lateNight":["friday","saturday"]}.
@@ -1695,7 +1707,7 @@ function loadRoster() {
 function regularBartenderId(roster, day, shiftType, date) {
   if (!shiftRunsOn(shiftType, day)) return null;
   const weekA = (roster.schedule[day] || {})[shiftType] || null;
-  if (!dayRotates(day) || !isWeekB(date)) return weekA;
+  if (!shiftRotates(day, shiftType) || !isWeekB(date)) return weekA;
   const weekB = (roster.alt[day] || {})[shiftType];
   if (!weekB) return weekA;
   return weekB === 'none' ? null : weekB;
@@ -1720,11 +1732,11 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
     <div class="schedule-day">
       <h2>${DAY_LABELS[day]}</h2>
       ${shiftTypesFor(day).map((shiftType) => `
-        <label for="${day}-${shiftType}">${SHIFT_LABELS[shiftType]}${dayRotates(day) ? ' — Week A' : ''}</label>
+        <label for="${day}-${shiftType}">${SHIFT_LABELS[shiftType]}${shiftRotates(day, shiftType) ? ' — Week A' : ''}</label>
         <select id="${day}-${shiftType}" name="${day}-${shiftType}">
           ${optionsHtml(schedule[day][shiftType])}
         </select>
-        ${dayRotates(day) ? `
+        ${shiftRotates(day, shiftType) ? `
         <label for="${day}-${shiftType}-b">${SHIFT_LABELS[shiftType]} — Week B</label>
         <select id="${day}-${shiftType}-b" name="${day}-${shiftType}-b">
           ${altOptionsHtml((alt[day] || {})[shiftType])}
@@ -1748,7 +1760,7 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
         <p class="subtitle">${actorSubtitleHtml(req.actor, 'schedule')}</p>
         ${actorNavHtml(req.actor)}
         <p class="subtitle">This repeats every week. Bartenders see only their own shifts and can request coverage from here.</p>
-        ${ROTATION_ANCHOR ? `<p class="subtitle">Week A is the week starting ${formatDateLong(parseDateKey(ROTATION_ANCHOR))}; Week B is the week after, and they alternate${ROTATION_DAYS.length ? ` on ${ROTATION_DAYS.map((d) => DAY_LABELS[d]).join(' and ')} only` : ''}. Only set a Week B person for a shift that changes every other week.</p>` : ''}
+        ${ROTATION_ANCHOR ? `<p class="subtitle">Week A is the week starting ${formatDateLong(parseDateKey(ROTATION_ANCHOR))}; Week B is the week after, and they alternate${ROTATION_DAYS.length ? ` for ${rotationSummary()} only` : ''}. Only set a Week B person for a shift that changes every other week.</p>` : ''}
         ${req.query.saved ? `<div class="subtitle" style="color: var(--accent);">Schedule saved.</div>` : ''}
 
         <form method="POST" action="/admin/schedule">
@@ -1770,7 +1782,7 @@ app.post('/admin/schedule', requireManagerPermission('schedule'), (req, res) => 
       db.setScheduleSlot(day, shiftType, bartenderId);
       // Days that don't rotate get their Week B cleared, so a leftover entry
       // can't resurface if ROTATION_DAYS is widened later.
-      if (ROTATION_ANCHOR) db.setScheduleAltSlot(day, shiftType, dayRotates(day) ? (req.body[`${day}-${shiftType}-b`] || '') : '');
+      if (ROTATION_ANCHOR) db.setScheduleAltSlot(day, shiftType, shiftRotates(day, shiftType) ? (req.body[`${day}-${shiftType}-b`] || '') : '');
     }
   }
   res.redirect('/admin/schedule?saved=1');
