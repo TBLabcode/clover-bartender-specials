@@ -2290,14 +2290,19 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   const bartender = db.findBartenderByPhone(from);
   const owner = db.findOwnerByPhone(from);
 
+  // The shift number is always required, even when only one shift is open:
+  // a bare YES to an old text could otherwise claim or approve whatever
+  // shift happens to be open now.
+  if ((bartender || owner) && !code) {
+    return res.send(sms.shiftReplyTwiml('Please include the shift number from the text, e.g. YES 3.'));
+  }
+
   if (bartender) {
     const open = db.getCoverageRequests().filter((r) => r.status === 'open');
-    const request = code
-      ? open.find((r) => r.id.toLowerCase() === code.toLowerCase())
-      : (open.length === 1 ? open[0] : undefined);
+    const request = open.find((r) => r.id.toLowerCase() === code.toLowerCase());
 
     if (!request) {
-      return res.send(sms.shiftReplyTwiml('No matching open shift found. Include the code, e.g. YES 3.'));
+      return res.send(sms.shiftReplyTwiml('No matching open shift found. Check the number in the text, e.g. YES 3.'));
     }
     if (request.bartenderId === bartender.id) {
       return res.send(sms.shiftReplyTwiml("That's your own shift, so you can't claim it yourself."));
@@ -2319,12 +2324,10 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
 
   if (owner) {
     const claimed = db.getCoverageRequests().filter((r) => r.status === 'claimed');
-    const request = code
-      ? claimed.find((r) => r.id.toLowerCase() === code.toLowerCase())
-      : (claimed.length === 1 ? claimed[0] : undefined);
+    const request = claimed.find((r) => r.id.toLowerCase() === code.toLowerCase());
 
     if (!request) {
-      return res.send(sms.shiftReplyTwiml('No matching claimed shift found. Include the code, e.g. YES 3.'));
+      return res.send(sms.shiftReplyTwiml('No matching claimed shift found. Check the number in the text, e.g. YES 3.'));
     }
 
     // Record who's actually covering this one specific date, without
