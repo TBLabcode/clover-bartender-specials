@@ -19,12 +19,26 @@ const approverNumbers = (process.env.APPROVER_PHONE_NUMBERS || '')
   .map((n) => n.trim())
   .filter(Boolean);
 
+// Twilio needs E.164 ("+19105551234"), but bartender/owner phones are stored
+// as plain 10-digit US numbers, and some callers pass those straight through
+// (e.g. the giver's/claimer's own confirmation text). Anything already
+// starting with "+" is left alone.
+function toE164(phone) {
+  const raw = String(phone || '').trim();
+  if (raw.startsWith('+')) return raw;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  return raw;
+}
+
 // Send one text to a single number. Defaults to the specials-approval
 // Messaging Service/number; pass TWILIO_SHIFT_MESSAGING_SERVICE_SID to
 // send from the separate shift-coverage number instead — these are two
 // distinct A2P campaigns and each recipient must have opted into the
 // one they're being sent from (see /sms-consent.html).
 async function sendText(toNumber, body, messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID) {
+  toNumber = toE164(toNumber);
   if (DRY_RUN) {
     console.log(`[DRY RUN] Would text ${toNumber}:\n${body}\n`);
     return { sid: 'DRY_RUN', to: toNumber, body };
@@ -37,10 +51,37 @@ async function sendText(toNumber, body, messagingServiceSid = process.env.TWILIO
   });
 }
 
+// Carriers want every A2P text to name the sender, and the shift-coverage
+// campaign's registered sample messages start with "<venue>: ". Set
+// SMS_BRAND_NAME per deployment (e.g. "Duck & Dive"); unset = no prefix, so
+// a venue whose campaign was approved without one keeps sending exactly
+// what it registered.
+const SMS_BRAND_NAME = (process.env.SMS_BRAND_NAME || '').trim();
+
+function withBrand(body) {
+  return SMS_BRAND_NAME ? `${SMS_BRAND_NAME}: ${body}` : body;
+}
+
+function escapeXml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+// TwiML reply to an incoming shift-coverage text, branded the same way as
+// outbound shift texts. Escaped because the brand name itself contains "&"
+// ("Duck & Dive"), which is invalid raw XML and would make Twilio drop the reply.
+function shiftReplyTwiml(body) {
+  return `<Response><Message>${escapeXml(withBrand(body))}</Message></Response>`;
+}
+
 // Send one text from the shift-coverage number (a separate A2P campaign
 // from the specials-approval flow above — see TWILIO_SHIFT_MESSAGING_SERVICE_SID).
 async function sendShiftText(toNumber, body) {
-  return sendText(toNumber, body, process.env.TWILIO_SHIFT_MESSAGING_SERVICE_SID);
+  return sendText(toNumber, withBrand(body), process.env.TWILIO_SHIFT_MESSAGING_SERVICE_SID);
 }
 
 // Send the same text to every approver (you + your business partner).
@@ -115,6 +156,8 @@ async function notifyBartendersShift(body, excludeBartenderIds = []) {
 module.exports = {
   sendText,
   sendShiftText,
+  shiftReplyTwiml,
+  SMS_BRAND_NAME,
   notifyApprovers,
   notifyOwners,
   notifyOwnersShift,

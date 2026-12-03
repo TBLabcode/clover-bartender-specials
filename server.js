@@ -2080,8 +2080,8 @@ app.post('/shifts/cover', requireBartenderAuth, requireCurrentConsent, async (re
   db.addCoverageRequest(request);
 
   await sms.notifyBartendersShift(
-    `${req.bartender.name} wants to give up ${request.dateLabel} (${SHIFT_LABELS[shiftType]}) — would you like this shift? ` +
-    `Reply YES ${request.id} to take it.`,
+    `${req.bartender.name} wants to give up ${request.dateLabel} (${SHIFT_LABELS[shiftType]}). Would you like this shift? ` +
+    `Reply YES ${request.id} to take it. Reply STOP to opt out.`,
     [req.bartender.id]
   );
 
@@ -2182,7 +2182,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   // to bounce a perfectly clear reply just for missing it.
   const match = body.match(/^YES\s*([a-zA-Z0-9]+)$/i) || body.match(/^YES$/i);
   if (!match) {
-    return res.send('<Response><Message>Reply "YES [code]" to take or approve a shift.</Message></Response>');
+    return res.send(sms.shiftReplyTwiml('Reply "YES [code]" to take or approve a shift.'));
   }
   const code = match[1];
 
@@ -2196,10 +2196,10 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       : (open.length === 1 ? open[0] : undefined);
 
     if (!request) {
-      return res.send('<Response><Message>No matching open shift found. Include the code, e.g. YES 3.</Message></Response>');
+      return res.send(sms.shiftReplyTwiml('No matching open shift found. Include the code, e.g. YES 3.'));
     }
     if (request.bartenderId === bartender.id) {
-      return res.send('<Response><Message>That\'s your own shift — you can\'t claim it yourself.</Message></Response>');
+      return res.send(sms.shiftReplyTwiml("That's your own shift, so you can't claim it yourself."));
     }
 
     db.updateCoverageRequest(request.id, {
@@ -2213,7 +2213,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       `${bartender.name} wants to take ${request.bartenderName}'s ${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) shift. Reply YES ${request.id} to approve.`
     );
 
-    return res.send('<Response><Message>Got it — waiting on an owner to approve.</Message></Response>');
+    return res.send(sms.shiftReplyTwiml('Got it. Waiting on an owner to approve.'));
   }
 
   if (owner) {
@@ -2223,7 +2223,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       : (claimed.length === 1 ? claimed[0] : undefined);
 
     if (!request) {
-      return res.send('<Response><Message>No matching claimed shift found. Include the code, e.g. YES 3.</Message></Response>');
+      return res.send(sms.shiftReplyTwiml('No matching claimed shift found. Include the code, e.g. YES 3.'));
     }
 
     // Record who's actually covering this one specific date, without
@@ -2242,7 +2242,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
     if (request.claimedByPhone) {
       await sms.sendShiftText(
         request.claimedByPhone,
-        `You're confirmed for ${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) — approved by an owner.`
+        `You're confirmed for ${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}), approved by an owner.`
       );
     }
 
