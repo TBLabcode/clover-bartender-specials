@@ -1757,7 +1757,7 @@ app.get('/admin/coverage', requireOwnerAuth, (req, res) => {
     ? requests.map((r) => `
         <li class="bartender-row">
           <div>
-            <strong>${escapeHtml(r.dateLabel)} (${escapeHtml(SHIFT_LABELS[r.shiftType] || r.shiftType)}) · code ${escapeHtml(r.id)}</strong>
+            <strong>${r.emergency ? 'EMERGENCY · ' : ''}${escapeHtml(r.dateLabel)} (${escapeHtml(SHIFT_LABELS[r.shiftType] || r.shiftType)}) · code ${escapeHtml(r.id)}</strong>
             <div class="subtitle">
               ${escapeHtml(r.bartenderName)} gave it up · status: ${escapeHtml(r.status)}
               ${r.claimedByName ? ` · claimed by ${escapeHtml(r.claimedByName)}, waiting on approval` : ''}
@@ -1956,7 +1956,7 @@ app.get('/shifts', requireBartenderAuth, requireCurrentConsent, (req, res) => {
     ? `<div class="subtitle" style="margin-bottom: 20px;">
         <strong>Pending requests:</strong><br/>
         ${myOpenRequests.map((r) =>
-          `${r.dateLabel} (${SHIFT_LABELS[r.shiftType]}) — ${
+          `${r.dateLabel} (${SHIFT_LABELS[r.shiftType]})${r.emergency ? ' · emergency' : ''} — ${
             r.status === 'claimed' ? `claimed by ${r.claimedByName}, waiting on an owner` : 'waiting for someone to claim it'
           }`
         ).join('<br/>')}
@@ -2012,6 +2012,10 @@ app.get('/shifts', requireBartenderAuth, requireCurrentConsent, (req, res) => {
               <input type="hidden" name="day" value="${day}" />
               <label for="${selectId}">Which date?</label>
               <select id="${selectId}" name="date">${dateOptionsHtml}</select>
+              <label style="display: flex; align-items: center; gap: 8px; margin-top: 10px;">
+                <input type="checkbox" name="emergency" value="1" style="width: auto;" />
+                Emergency: I can't make it. Fill-ins get it if nobody takes it in ${EMERGENCY_ESCALATE_MINUTES} minutes.
+              </label>
               <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">
                 ${buttons.join('')}
               </div>
@@ -2093,12 +2097,17 @@ app.post('/shifts/cover', requireBartenderAuth, requireCurrentConsent, async (re
     dateLabel: formatDateLong(parseDateKey(date)),
     status: 'open',
     createdAt: Date.now(),
+    emergency: req.body.emergency === '1',
   };
   db.addCoverageRequest(request);
 
+  // Emergency: regulars get first crack, and runCoverageEscalation hands it
+  // to the fill-in list after EMERGENCY_ESCALATE_MINUTES if nobody claims it.
+  const opener = request.emergency
+    ? `URGENT: ${req.bartender.name} can't make ${request.dateLabel} (${SHIFT_LABELS[shiftType]}). Can you cover it?`
+    : `${req.bartender.name} wants to give up ${request.dateLabel} (${SHIFT_LABELS[shiftType]}). Would you like this shift?`;
   await sms.notifyBartendersShift(
-    `${req.bartender.name} wants to give up ${request.dateLabel} (${SHIFT_LABELS[shiftType]}). Would you like this shift? ` +
-    `Reply YES ${request.id} to take it. Reply STOP to opt out.`,
+    `${opener} Reply YES ${request.id} to take it. Reply STOP to opt out.`,
     [req.bartender.id]
   );
 
@@ -2284,7 +2293,12 @@ const COVERAGE_ESCALATE_AFTER_HOURS = 24;
 const FILL_IN_CUTOFF_HOURS = 12;
 const OWNER_ALERT_HOURS = 4;
 const HOUR_MS = 60 * 60 * 1000;
-const COVERAGE_CHECK_INTERVAL_MS = Number(process.env.COVERAGE_CHECK_INTERVAL_MS) || 15 * 60 * 1000;
+// Emergency requests skip the 24h/12h rule: regulars get them first, and if
+// nobody claims within this many minutes the fill-in list is texted.
+const EMERGENCY_ESCALATE_MINUTES = Number(process.env.EMERGENCY_ESCALATE_MINUTES) || 15;
+// Checked every minute (a single small file read) so a 15-minute emergency
+// window isn't stretched to 30 by a coarse timer.
+const COVERAGE_CHECK_INTERVAL_MS = Number(process.env.COVERAGE_CHECK_INTERVAL_MS) || 60 * 1000;
 
 // When each shift starts, in local hours (13.5 = 1:30pm). Override per venue
 // with SHIFT_START_HOURS, e.g. {"day":13,"night":19,"lateNight":21}.
@@ -2306,18 +2320,23 @@ async function runCoverageEscalation(now = Date.now()) {
     if (now >= start) continue; // shift already started — nothing useful to send
 
     const label = `${request.dateLabel} (${SHIFT_LABELS[request.shiftType]})`;
+    // An emergency request keeps the regulars-only window even when the
+    // shift is close, so the 12h cutoff and the owner alert both wait for it.
+    const regularsWindowOver = !request.emergency || now >= request.createdAt + EMERGENCY_ESCALATE_MINUTES * 60 * 1000;
 
-    if (!request.escalatedAt &&
-        (now >= request.createdAt + COVERAGE_ESCALATE_AFTER_HOURS * HOUR_MS || now >= start - FILL_IN_CUTOFF_HOURS * HOUR_MS)) {
+    const escalateDue = request.emergency
+      ? regularsWindowOver
+      : (now >= request.createdAt + COVERAGE_ESCALATE_AFTER_HOURS * HOUR_MS || now >= start - FILL_IN_CUTOFF_HOURS * HOUR_MS);
+    if (!request.escalatedAt && escalateDue) {
       db.updateCoverageRequest(request.id, { escalatedAt: now });
       await sms.notifyFillInsShift(
-        `${request.bartenderName}'s ${label} still needs coverage. Would you like this shift? ` +
+        `${request.emergency ? 'URGENT: ' : ''}${request.bartenderName}'s ${label} still needs coverage. Would you like this shift? ` +
         `Reply YES ${request.id} to take it. Reply STOP to opt out.`,
         [request.bartenderId]
       );
     }
 
-    if (!request.ownerAlertedAt && now >= start - OWNER_ALERT_HOURS * HOUR_MS) {
+    if (!request.ownerAlertedAt && regularsWindowOver && now >= start - OWNER_ALERT_HOURS * HOUR_MS) {
       db.updateCoverageRequest(request.id, { ownerAlertedAt: now });
       await sms.notifyOwnersShift(`${request.bartenderName}'s ${label} still has no coverage. Nobody has claimed it.`);
     }
