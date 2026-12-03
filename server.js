@@ -1676,6 +1676,8 @@ const ROTATION_DAYS = (process.env.ROTATION_DAYS || '')
   .filter((r) => db.DAYS.includes(r.day));
 function shiftRotates(day, shiftType) {
   if (!ROTATION_ANCHOR) return false;
+  if (swapPairFor(day, shiftType)) return false; // swap pairs alternate on their own
+
   if (ROTATION_DAYS.length === 0) return true;
   return ROTATION_DAYS.some((r) => r.day === day && (!r.shiftType || r.shiftType === shiftType));
 }
@@ -1698,6 +1700,22 @@ function shiftTypesFor(day) {
   return db.SHIFT_TYPES.filter((t) => shiftRunsOn(t, day));
 }
 
+// Two people who trade a pair of shifts every other week, e.g.
+// "friday:night/lateNight,saturday:night/lateNight". The person set on the
+// first shift is "Person A" and works it in Week A; the person on the second
+// is "Person B". In Week B they swap. Needs ROTATION_ANCHOR for the weeks.
+const SWAP_PAIRS = (process.env.SWAP_PAIRS || '')
+  .split(',')
+  .map((entry) => {
+    const [day, pair] = entry.trim().split(':');
+    const [first, second] = (pair || '').split('/').map((s) => s.trim());
+    return { day: (day || '').trim().toLowerCase(), first, second };
+  })
+  .filter((p) => db.DAYS.includes(p.day) && p.first && p.second && p.first !== p.second);
+function swapPairFor(day, shiftType) {
+  return SWAP_PAIRS.find((p) => p.day === day && (p.first === shiftType || p.second === shiftType)) || null;
+}
+
 function loadRoster() {
   return { schedule: db.getSchedule(), alt: db.getScheduleAlt() };
 }
@@ -1706,11 +1724,24 @@ function loadRoster() {
 // one-off coverage swap is layered on top.
 function regularBartenderId(roster, day, shiftType, date) {
   if (!shiftRunsOn(shiftType, day)) return null;
+  const pair = ROTATION_ANCHOR && swapPairFor(day, shiftType);
+  if (pair) {
+    const partner = pair.first === shiftType ? pair.second : pair.first;
+    return (roster.schedule[day] || {})[isWeekB(date) ? partner : shiftType] || null;
+  }
   const weekA = (roster.schedule[day] || {})[shiftType] || null;
   if (!shiftRotates(day, shiftType) || !isWeekB(date)) return weekA;
   const weekB = (roster.alt[day] || {})[shiftType];
   if (!weekB) return weekA;
   return weekB === 'none' ? null : weekB;
+}
+
+function swapLabel(day, shiftType) {
+  const pair = ROTATION_ANCHOR && swapPairFor(day, shiftType);
+  if (!pair) return null;
+  const isFirst = pair.first === shiftType;
+  const [weekA, weekB] = isFirst ? [pair.first, pair.second] : [pair.second, pair.first];
+  return `${isFirst ? 'Person A' : 'Person B'}: ${SHIFT_LABELS[weekA]} in Week A, ${SHIFT_LABELS[weekB]} in Week B`;
 }
 
 // --- GET /admin/schedule — owner sets the recurring weekly roster ---
@@ -1732,7 +1763,7 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
     <div class="schedule-day">
       <h2>${DAY_LABELS[day]}</h2>
       ${shiftTypesFor(day).map((shiftType) => `
-        <label for="${day}-${shiftType}">${SHIFT_LABELS[shiftType]}${shiftRotates(day, shiftType) ? ' — Week A' : ''}</label>
+        <label for="${day}-${shiftType}">${swapLabel(day, shiftType) || `${SHIFT_LABELS[shiftType]}${shiftRotates(day, shiftType) ? ' — Week A' : ''}`}</label>
         <select id="${day}-${shiftType}" name="${day}-${shiftType}">
           ${optionsHtml(schedule[day][shiftType])}
         </select>
@@ -1760,7 +1791,7 @@ app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
         <p class="subtitle">${actorSubtitleHtml(req.actor, 'schedule')}</p>
         ${actorNavHtml(req.actor)}
         <p class="subtitle">This repeats every week. Bartenders see only their own shifts and can request coverage from here.</p>
-        ${ROTATION_ANCHOR ? `<p class="subtitle">Week A is the week starting ${formatDateLong(parseDateKey(ROTATION_ANCHOR))}; Week B is the week after, and they alternate${ROTATION_DAYS.length ? ` for ${rotationSummary()} only` : ''}. Only set a Week B person for a shift that changes every other week.</p>` : ''}
+        ${ROTATION_ANCHOR ? `<p class="subtitle">Week A is the week starting ${formatDateLong(parseDateKey(ROTATION_ANCHOR))}; Week B is the week after, and they alternate${ROTATION_DAYS.length ? ` for ${rotationSummary()} only` : ''}. Only set a Week B person for a shift that changes every other week.${SWAP_PAIRS.length ? ` On ${[...new Set(SWAP_PAIRS.map((p) => DAY_LABELS[p.day]))].join(' and ')}, Person A and Person B swap shifts each week.` : ''}</p>` : ''}
         ${req.query.saved ? `<div class="subtitle" style="color: var(--accent);">Schedule saved.</div>` : ''}
 
         <form method="POST" action="/admin/schedule">
