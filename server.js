@@ -2085,13 +2085,14 @@ app.get('/shifts', requireBartenderAuth, requireCurrentConsent, (req, res) => {
               <input type="hidden" name="day" value="${day}" />
               <label for="${selectId}">Which date?</label>
               <select id="${selectId}" name="date">${dateOptionsHtml}</select>
-              <label style="display: flex; align-items: center; gap: 8px; margin-top: 10px;">
-                <input type="checkbox" name="emergency" value="1" style="width: auto;" />
-                Emergency: I can't make it. Fill-ins get it if nobody takes it in ${EMERGENCY_ESCALATE_MINUTES} minutes.
-              </label>
-              <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px;">
                 ${buttons.join('')}
+                <label style="display: flex; align-items: center; gap: 8px; margin: 0 0 0 auto; padding-left: 16px; white-space: nowrap; cursor: pointer;">
+                  <input type="checkbox" name="emergency" value="1" style="width: 22px; height: 22px; margin: 0;" />
+                  <strong>Emergency</strong>
+                </label>
               </div>
+              <p class="subtitle" style="margin: 6px 0 0;">Tick Emergency if you can't make it: fill-ins get it if nobody takes it in ${EMERGENCY_ESCALATE_MINUTES} minutes.</p>
             </form>
           </div>`;
       }).join('')
