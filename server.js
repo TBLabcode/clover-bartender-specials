@@ -850,7 +850,7 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
       </div>
       <div id="posting-overlay" class="posting-overlay" hidden>
         <div class="posting-box">
-          <div class="beer-spinner" aria-hidden="true">🍺</div>
+          ${SOCIAL_SPINNER_IMAGE ? `<img class="post-spinner-img" src="${escapeHtml(SOCIAL_SPINNER_IMAGE)}" alt="" aria-hidden="true" />` : '<div class="beer-spinner" aria-hidden="true">🍺</div>'}
           <strong>Posting to Facebook &amp; Instagram…</strong>
           <p class="subtitle">This can take up to a minute. Don't tap again or leave this page.</p>
         </div>
@@ -887,6 +887,8 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
   `);
 });
 
+// Per-venue "posting…" picture (e.g. /duck-dive-spinner.png); unset = 🍺.
+const SOCIAL_SPINNER_IMAGE = (process.env.SOCIAL_SPINNER_IMAGE || '').trim();
 const SOCIAL_DUPLICATE_WINDOW_MS = 3 * 60 * 1000;
 const recentSocialPosts = new Map(); // "bartenderId|caption" -> time posted
 setInterval(() => {
