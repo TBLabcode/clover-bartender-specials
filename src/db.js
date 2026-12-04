@@ -160,6 +160,18 @@ function setBartenderName(id, name) {
   return bartender;
 }
 
+// Sets a new passcode (already hashed) and signs the bartender out
+// everywhere, so the old passcode stops working right away.
+function setBartenderPasscode(id, passcodeHash) {
+  const data = readDb();
+  const bartender = data.bartenders.find((b) => b.id === id);
+  if (!bartender) return null;
+  bartender.passcodeHash = passcodeHash;
+  data.sessions = data.sessions.filter((s) => s.bartenderId !== id);
+  writeDb(data);
+  return bartender;
+}
+
 // Re-saves every bartender's phone through normalizePhone (fixes a stray
 // leading "+1" some records were entered with, which breaks outbound texts —
 // `+1${phone}` becomes "+1+1XXXXXXXXXX") without touching their passcode or
@@ -414,6 +426,7 @@ module.exports = {
   setBartenderConsentVersion,
   setBartenderFillIn,
   setBartenderName,
+  setBartenderPasscode,
   normalizeAllBartenderPhones,
   MANAGER_PERMISSION_KEYS,
   setBartenderManagerPermissions,
