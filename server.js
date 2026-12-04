@@ -838,20 +838,61 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
           Signed in as ${req.bartender.name} · <a href="/menu">Menu</a>
         </p>
         ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
-        <form method="POST" action="/social/new" enctype="multipart/form-data">
+        <form method="POST" action="/social/new" enctype="multipart/form-data" id="social-form">
           <label for="photo">Photo</label>
           <input type="file" id="photo" name="photo" accept="image/jpeg,image/png" required />
 
           <label for="caption">Caption</label>
           <textarea id="caption" name="caption" rows="4" required></textarea>
 
-          <button type="submit">Post to Facebook &amp; Instagram</button>
+          <button type="submit" id="social-submit">Post to Facebook &amp; Instagram</button>
         </form>
       </div>
+      <div id="posting-overlay" class="posting-overlay" hidden>
+        <div class="posting-box">
+          <div class="beer-spinner" aria-hidden="true">🍺</div>
+          <strong>Posting to Facebook &amp; Instagram…</strong>
+          <p class="subtitle">This can take up to a minute. Don't tap again or leave this page.</p>
+        </div>
+      </div>
+      <script>
+        // One tap = one post: lock the form and show the spinner the moment
+        // it's submitted, since the upload + Meta API calls take a while.
+        (function () {
+          var form = document.getElementById('social-form');
+          var button = document.getElementById('social-submit');
+          var overlay = document.getElementById('posting-overlay');
+          var sending = false;
+          form.addEventListener('submit', function (e) {
+            if (sending) { e.preventDefault(); return; }
+            sending = true;
+            button.disabled = true;
+            button.textContent = 'Posting…';
+            overlay.hidden = false;
+          });
+          // Coming back with the browser's Back button restores the old page;
+          // unlock it so a genuinely new post can be made.
+          window.addEventListener('pageshow', function (e) {
+            if (e.persisted) {
+              sending = false;
+              button.disabled = false;
+              button.textContent = 'Post to Facebook & Instagram';
+              overlay.hidden = true;
+            }
+          });
+        })();
+      </script>
     </body>
     </html>
   `);
 });
+
+const SOCIAL_DUPLICATE_WINDOW_MS = 3 * 60 * 1000;
+const recentSocialPosts = new Map(); // "bartenderId|caption" -> time posted
+setInterval(() => {
+  const cutoff = Date.now() - SOCIAL_DUPLICATE_WINDOW_MS;
+  for (const [key, at] of recentSocialPosts) if (at < cutoff) recentSocialPosts.delete(key);
+}, 10 * 60 * 1000).unref();
 
 // --- POST /social/new — upload the photo, post it, then clean up the file ---
 app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.single('photo'), async (req, res) => {
@@ -864,6 +905,16 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.sing
     fs.unlink(req.file.path, () => {});
     return res.redirect('/social/new?error=' + encodeURIComponent('A caption is required.'));
   }
+
+  // Server-side backstop for double taps: the same bartender posting the
+  // same caption again within a few minutes is treated as a duplicate.
+  const dupKey = `${req.bartender.id}|${caption}`;
+  const lastAt = recentSocialPosts.get(dupKey);
+  if (lastAt && Date.now() - lastAt < SOCIAL_DUPLICATE_WINDOW_MS) {
+    fs.unlink(req.file.path, () => {});
+    return res.redirect('/social/new?error=' + encodeURIComponent('That post was already sent a moment ago, so it was not posted again. Check Facebook and Instagram.'));
+  }
+  recentSocialPosts.set(dupKey, Date.now());
 
   const imageUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
 
