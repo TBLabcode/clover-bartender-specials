@@ -1473,6 +1473,13 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
           <div>
             <strong>${b.name}</strong>${isManager ? ` <span class="subtitle">(Manager: ${grantedLabels.join(', ')})</span>` : ''}
             <div class="subtitle">${b.phone}</div>
+            <details class="rename-bartender">
+              <summary class="subtitle" style="cursor: pointer; margin: 4px 0 0;">Edit name</summary>
+              <form method="POST" action="/admin/bartenders/${b.id}/name" style="display: flex; gap: 8px; margin-top: 6px;">
+                <input type="text" name="name" value="${escapeHtml(b.name)}" required style="margin: 0;" />
+                <button type="submit" class="secondary-btn" style="width: auto; margin: 0;">Save</button>
+              </form>
+            </details>
           </div>
           <div class="manager-row-actions">
             ${managerToggleButtonHtml(isManager)}
@@ -1587,6 +1594,16 @@ app.post('/admin/bartenders/:id/permissions', requireManagerPermission('bartende
     bartenders: !!req.body.bartenders,
     schedule: !!req.body.schedule,
   });
+  res.redirect('/admin/bartenders');
+});
+
+// --- POST /admin/bartenders/:id/name — fix a misspelled name in place ---
+app.post('/admin/bartenders/:id/name', requireManagerPermission('bartenders'), (req, res) => {
+  const name = (req.body.name || '').trim();
+  if (!name) {
+    return res.redirect('/admin/bartenders?error=' + encodeURIComponent('Name can’t be empty.'));
+  }
+  db.setBartenderName(req.params.id, name);
   res.redirect('/admin/bartenders');
 });
 
