@@ -1480,6 +1480,13 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
                 <button type="submit" class="secondary-btn" style="width: auto; margin: 0;">Save</button>
               </form>
             </details>
+            <details class="change-passcode">
+              <summary class="subtitle" style="cursor: pointer; margin: 4px 0 0;">Change passcode</summary>
+              <form method="POST" action="/admin/bartenders/${b.id}/passcode" style="display: flex; gap: 8px; margin-top: 6px;">
+                <input type="text" name="passcode" inputmode="numeric" autocomplete="off" placeholder="New passcode" required style="margin: 0;" />
+                <button type="submit" class="secondary-btn" style="width: auto; margin: 0;">Save</button>
+              </form>
+            </details>
           </div>
           <div class="manager-row-actions">
             ${managerToggleButtonHtml(isManager)}
@@ -1512,6 +1519,7 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
         <p class="subtitle">${actorSubtitleHtml(req.actor, 'bartenders')}</p>
         ${actorNavHtml(req.actor)}
         ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
+        ${req.query.passcode ? `<div class="subtitle" style="color: var(--accent);">New passcode saved for ${escapeHtml(req.query.passcode)}. They'll need it next time they sign in.</div>` : ''}
         ${req.query.fixed ? `<div class="subtitle" style="color: var(--accent);">Fixed ${escapeHtml(req.query.fixed)} phone number(s) — passcodes untouched.</div>` : ''}
 
         <ul class="bartender-list">${rows || '<li class="subtitle">No bartenders added yet.</li>'}</ul>
@@ -1605,6 +1613,19 @@ app.post('/admin/bartenders/:id/name', requireManagerPermission('bartenders'), (
   }
   db.setBartenderName(req.params.id, name);
   res.redirect('/admin/bartenders');
+});
+
+// --- POST /admin/bartenders/:id/passcode — set a new passcode ---
+app.post('/admin/bartenders/:id/passcode', requireManagerPermission('bartenders'), (req, res) => {
+  const passcode = (req.body.passcode || '').trim();
+  if (!passcode) {
+    return res.redirect('/admin/bartenders?error=' + encodeURIComponent('Passcode can’t be empty.'));
+  }
+  const bartender = db.setBartenderPasscode(req.params.id, auth.hashPasscode(passcode));
+  if (!bartender) {
+    return res.redirect('/admin/bartenders?error=' + encodeURIComponent('Bartender not found.'));
+  }
+  res.redirect('/admin/bartenders?passcode=' + encodeURIComponent(bartender.name));
 });
 
 app.post('/admin/bartenders/:id/delete', requireManagerPermission('bartenders'), (req, res) => {
