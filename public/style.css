@@ -286,3 +286,43 @@ button.danger {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
+
+/* Social post "please wait" overlay: a spinning beer while the post uploads. */
+.posting-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 1000;
+}
+.posting-overlay[hidden] { display: none; }
+.posting-box {
+  background: var(--panel);
+  border-radius: 16px;
+  padding: 28px 24px;
+  max-width: 320px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.posting-box .subtitle { margin: 0; }
+.beer-spinner {
+  font-size: 64px;
+  line-height: 1;
+  margin-bottom: 16px;
+  display: inline-block;
+  animation: beer-spin 1.2s ease-in-out infinite;
+}
+@keyframes beer-spin {
+  0% { transform: rotate(0deg); }
+  50% { transform: rotate(180deg) scale(1.15); }
+  100% { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .beer-spinner { animation-duration: 3s; }
+}
