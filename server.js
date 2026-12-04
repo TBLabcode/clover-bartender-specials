@@ -850,7 +850,7 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.sing
 
     const lines = [
       `Facebook: ${result.facebook.success ? 'posted' : `failed — ${result.facebook.error}`}`,
-      `Instagram: ${result.instagram.success ? 'posted' : `failed — ${result.instagram.error}`}`,
+      `Instagram: ${result.instagram.success ? 'posted' : result.instagram.skipped ? 'not connected yet' : `failed — ${result.instagram.error}`}`,
     ];
 
     res.send(`

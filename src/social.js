@@ -44,13 +44,20 @@ async function postPhoto(imageUrl, caption) {
     };
   }
 
+  // A venue whose Instagram isn't linked yet leaves IG_BUSINESS_ACCOUNT_ID
+  // unset: Facebook still posts, and Instagram is reported as skipped rather
+  // than as a failed API call.
+  const instagramReady = !!process.env.IG_BUSINESS_ACCOUNT_ID;
+
   const [facebook, instagram] = await Promise.all([
     postToFacebook(imageUrl, caption)
       .then((id) => ({ success: true, id }))
       .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message })),
-    postToInstagram(imageUrl, caption)
-      .then((id) => ({ success: true, id }))
-      .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message })),
+    instagramReady
+      ? postToInstagram(imageUrl, caption)
+        .then((id) => ({ success: true, id }))
+        .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message }))
+      : Promise.resolve({ success: false, skipped: true }),
   ]);
 
   return { facebook, instagram };
