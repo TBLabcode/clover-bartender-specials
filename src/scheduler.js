@@ -141,7 +141,8 @@ async function sendDailyReport() {
   const orders = await clover.getOrdersBetween(startMs, endMs);
 
   // Gross sales = item prices before discounts and tax (Clover's own
-  // definition), from each order's line items.
+  // definition), from each order's line items. The report shows NET sales
+  // (gross minus discounts, still before tax).
   let grossSales = 0;
   let totalDiscounts = 0;
 
@@ -151,6 +152,7 @@ async function sendDailyReport() {
     totalDiscounts += orderDiscountCents(order);
   }
 
+  const netSales = grossSales - totalDiscounts;
   const dateLabel = reportRangeLabel(startMs, endMs);
 
   // Tips/cash come from payment data and payouts from cash-drawer events,
@@ -178,7 +180,7 @@ async function sendDailyReport() {
 
   await sms.notifyApprovers(
     `Sales report for ${dateLabel}:\n` +
-    `Gross sales: ${formatMoney(grossSales)}\n` +
+    `Net sales: ${formatMoney(netSales)}\n` +
     `${cardTipsLine}\n` +
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
