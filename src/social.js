@@ -15,6 +15,9 @@ async function postToFacebook(imageUrl, caption) {
       access_token: process.env.FB_PAGE_ACCESS_TOKEN,
     },
   });
+  // Log Facebook's reply (ids only, never the token) so a "posted but I can't
+  // see it" report can be traced to a specific post.
+  console.log(`[social] Facebook accepted photo: id=${data.id} post_id=${data.post_id || 'none'}`);
   return data.post_id || data.id;
 }
 
@@ -30,6 +33,7 @@ async function postToInstagram(imageUrl, caption) {
     params: { creation_id: container.data.id, access_token: accessToken },
   });
 
+  console.log(`[social] Instagram published: media_id=${publish.data.id}`);
   return publish.data.id;
 }
 
@@ -52,6 +56,9 @@ async function postPhoto(imageUrl, caption) {
       .then((id) => ({ success: true, id }))
       .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message })),
   ]);
+
+  const describe = (r) => (r.success ? `ok id=${r.id}` : r.skipped ? 'skipped (not connected)' : `FAILED: ${r.error}`);
+  console.log(`[social] Post result — Facebook: ${describe(facebook)} | Instagram: ${describe(instagram)}`);
 
   return { facebook, instagram };
 }
