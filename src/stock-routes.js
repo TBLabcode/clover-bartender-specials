@@ -13,9 +13,22 @@ const INVOICE_DIR = path.join(DATA_DIR, 'invoices');
 
 const CATEGORY_LABELS = { liquor: 'Liquor', beer: 'Beer (cans & bottles)', draft: 'Draft (kegs)', wine: 'Wine', cider: 'Cider', mixer: 'Mixers', other: 'Other' };
 // Imperial pints (19.2 oz): half barrel 1984 oz -> 103, sixtel 661 oz -> 34, quarter 992 oz -> 51
-// A regular liquor pour is 1.5 oz; a double is 2.5 oz (so 2.5/1.5 servings, not two).
-const DOUBLE_SERVINGS = 2.5 / 1.5;
-const KEG_PINTS = { 'half barrel': 103, 'quarter barrel': 51, sixtel: 34, other: 103 };
+// A regular liquor pour is 1.5 oz; a double is 2.75 oz (so 2.75/1.5 servings, not two).
+const DOUBLE_SERVINGS = 2.75 / 1.5;
+const IMPERIAL_PINT_OZ = 19.2;
+// Kegs are sixtels (34 pints) except these, which are half barrels (103).
+const HALF_BARREL_RX = /guinness|tropical ligh?tn?ing/i;
+const kegPintsFor = (name) => (HALF_BARREL_RX.test(String(name || '')) ? KEG_PINTS['half barrel'] : KEG_PINTS.sixtel);
+// "20oz Guinness" / "10oz Guinness" / "PBR 12 oz": the beer's name and the glass. The 20oz glass is one imperial pint.
+function parseDraftName(name) {
+  let m = String(name).match(/^(\d+(?:\.\d+)?)\s*oz\.?\s+(.+)$/i);
+  if (m) return { base: m[2].trim(), oz: Number(m[1]), prefix: true };
+  m = String(name).match(/^(.+?)\s+(\d+(?:\.\d+)?)\s*oz\.?$/i);
+  if (m) return { base: m[1].trim(), oz: Number(m[2]), prefix: false };
+  return null;
+}
+const pintsPerPour = (oz) => (!oz ? 1 : oz === 20 ? 1 : oz / IMPERIAL_PINT_OZ);
+const KEG_PINTS = { 'half barrel': 103, 'quarter barrel': 51, sixtel: 34, other: 34 };
 
 const BEER_RX = /\b(pbr|pabst|michelob|ultra|miller|lite|high life|mgd|bud|budweiser|busch|coors|banquet|corona|modelo|pacifico|dos equis|heineken|stella|guinness|yuengling|natural|natty|blue moon|sam adams|yuengling|white claw|truly|seltzer|cider|ipa|lager|ale|stout|pilsner|beer|hard)\b/i;
 
@@ -64,8 +77,9 @@ function guessProduct(name, hint = '', sizeMl = null, kegSize = null) {
   const h = String(hint || '').toLowerCase();
   const oz = (n.match(/(\d+(?:\.\d+)?)\s*oz/i) || [])[1];
   if (kegSize || h.includes('draft') || /\bkeg\b/i.test(n)) {
-    const pints = KEG_PINTS[kegSize || 'half barrel'] || 103;
-    return { category: 'draft', unitLabel: 'keg', servingsPerUnit: pints, servingsPerSale: oz ? Number(oz) / 19.2 : 1 };
+    const pints = kegSize ? (KEG_PINTS[kegSize] || KEG_PINTS.sixtel) : kegPintsFor(n);
+    const d = parseDraftName(n);
+    return { category: 'draft', unitLabel: 'keg', servingsPerUnit: pints, servingsPerSale: d ? pintsPerPour(d.oz) : (oz ? pintsPerPour(Number(oz)) : 1) };
   }
   if (h.includes('wine')) return { category: 'wine', unitLabel: 'bottle', servingsPerUnit: 5, servingsPerSale: 1 };
   if (h.includes('bottled beer') || BEER_RX.test(n)) {
@@ -245,10 +259,37 @@ ${actorNavHtml(req.actor)}
       return m && (allNames.has(m[1].toLowerCase()) || existing.has(m[1].toLowerCase()) || mapped.has(m[1].toLowerCase())) ? m[1] : null;
     };
     const doubleLinks = [];
+    // Draft: "20oz X" (an imperial pint) names the keg; "10oz X" and other pours of the same beer
+    // come off that same keg. A beer's product is named for the beer, not the glass.
+    const isDraft = (r) => /draft/i.test(r.category || '');
+    const draftProductName = (r) => {
+      const d = parseDraftName(r.name);
+      const base = d ? d.base : r.name;
+      const clash = base.toLowerCase() !== r.name.toLowerCase() && (allNames.has(base.toLowerCase()) || existing.has(base.toLowerCase()));
+      return clash ? `${base} (draft)` : base;
+    };
+    const kegs = items.filter((r) => isDraft(r) && (!parseDraftName(r.name) || !parseDraftName(r.name).prefix || parseDraftName(r.name).oz === 20));
+    const kegTokens = kegs.map((r) => ({ productName: draftProductName(r), tokens: tokens(parseDraftName(r.name) ? parseDraftName(r.name).base : r.name) }));
+    const sameBeer = (base) => {
+      const t = tokens(base);
+      return kegTokens.find((k) => k.tokens.size && t.size && ([...t].every((x) => k.tokens.has(x)) || [...k.tokens].every((x) => t.has(x))));
+    };
+    const draftLinks = [];
     for (const r of items) {
       const name = r.name;
       if (r.qty < minQty) { skippedLow++; continue; }
       if (existing.has(name.toLowerCase()) || mapped.has(name.toLowerCase()) || ignored.has(name.toLowerCase())) { skippedKnown++; continue; }
+      if (isDraft(r)) {
+        const d = parseDraftName(name);
+        const servings = d ? pintsPerPour(d.oz) : 1;
+        if (d && d.prefix && d.oz !== 20) {
+          const keg = sameBeer(d.base);
+          if (keg) { draftLinks.push({ name, product: keg.productName, servings }); continue; }
+        }
+        const productName = draftProductName(r);
+        toAdd.push({ name: productName, category: 'draft', unitLabel: 'keg', servingsPerUnit: kegPintsFor(d ? d.base : name), toastItemName: name, servingsPerSale: servings });
+        continue;
+      }
       const base = doubleOf(name);
       if (base) { doubleLinks.push({ name, base }); continue; }
       const g = guessProduct(name, r.category);
@@ -261,7 +302,12 @@ ${actorNavHtml(req.actor)}
       const target = productByName.get(d.base.toLowerCase()) || (posByName.get(d.base.toLowerCase()) && { id: posByName.get(d.base.toLowerCase()).product_id });
       if (target) { ledger.mapPosItem(d.name, target.id, DOUBLE_SERVINGS); doubles++; }
     }
-    return { added: result.added.length, failed: result.skipped.length, doubles, skippedLow, skippedKnown };
+    let pours = 0;
+    for (const d of draftLinks) {
+      const target = productByName.get(d.product.toLowerCase());
+      if (target) { ledger.mapPosItem(d.name, target.id, d.servings); pours++; }
+    }
+    return { added: result.added.length, failed: result.skipped.length, doubles, pours, skippedLow, skippedKnown };
   }
 
   app.post('/stock/products/import', inv, upload.single('csv'), (req, res) => {
@@ -271,8 +317,8 @@ ${actorNavHtml(req.actor)}
     const minQty = Number(req.body.minQty) || 0;
     const r = importToastItems(items, minQty);
     bounce(res, '/stock/products', 'ok',
-      `Imported ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles (DBL, 2.5 oz) to their single` : ''}. Skipped ${r.skippedLow} that sold under ${minQty} and ${r.skippedKnown} already here` +
-      `${r.failed ? `, ${r.failed} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
+      `Imported ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles (DBL, 2.75 oz) to their single` : ''}${r.pours ? `, ${r.pours} smaller draft pours to their keg` : ''}. Skipped ${r.skippedLow} that sold under ${minQty} and ${r.skippedKnown} already here` +
+      `${r.failed ? `, ${r.failed} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, draft pours come off kegs counted in 19.2 oz imperial pints (sixtel 34; Guinness and Tropical Lightning are half barrels, 103).`);
   });
 
   app.get('/stock/products/:id', inv, (req, res) => {
@@ -967,12 +1013,22 @@ ${actorNavHtml(req.actor)}
       <form method="POST" action="/stock/golive/sync" enctype="multipart/form-data"><div class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /> <button type="submit">Compare</button></div></form>
       <h3>2 · Check the setup</h3>${checks}
       <details><summary>Unit sizes in use</summary><table class="stock"><tr><th>Type</th><th>Unit</th><th class="num">Servings</th><th class="num">Products</th></tr>${sizeRows}</table>
-        <p class="muted">Liquor: 17 per 750 ml, 22 per liter, 39 per 1.75 L (1.5 oz pours; a DBL takes 2.5 oz). Draft: 19.2 oz imperial pints. Wine: 5 per bottle. Cans and bottles: 1.</p></details>
+        <p class="muted">Liquor: 17 per 750 ml, 22 per liter, 39 per 1.75 L (1.5 oz pours; a DBL takes 2.75 oz). Draft: 19.2 oz imperial pints. Wine: 5 per bottle. Cans and bottles: 1.</p></details>
       <h3>3 · Starting count</h3>
       <p class="subtitle">${counted ? 'The starting count is done.' : 'Count everything on the shelves, in the cooler and in the back. Counts are blind, so nobody sees the expected number. Finishing it sets the starting stock.'}</p>
       ${counted ? '' : '<form method="GET" action="/stock/count"><button type="submit">Open the count screen</button></form>'}
+      ${counted || !req.actor.isOwner ? '' : `<details><summary>Start over (wipe products and re-import)</summary>
+        <p class="subtitle">Deletes every product, Toast link, invoice, order and sales import so you can import again from a clean slate. Vendors stay. This is only possible before the starting count is finalized.</p>
+        <form method="POST" action="/stock/golive/reset" onsubmit="return confirm('Wipe all products and start over?')"><div class="row-form"><input name="confirm" placeholder="Type RESET" autocomplete="off" /> <button type="submit" class="danger">Wipe it</button></div></form></details>`}
       <h3>4 · Then</h3>
       <p class="subtitle">Import each week's Product Mix on the <a href="/stock/sales">Sales import</a> page, starting the day after the count. Check deliveries in against the order. Count again from time to time under Count / Audit.</p>`, { current: 'golive' });
+  });
+
+  app.post('/stock/golive/reset', inv, (req, res) => {
+    if (!req.actor.isOwner) return bounce(res, '/stock/golive', 'error', 'Only an owner can wipe the inventory data.');
+    if (String(req.body.confirm || '').trim() !== 'RESET') return bounce(res, '/stock/golive', 'error', 'Type RESET to confirm.');
+    try { ledger.resetBeforeCount(); bounce(res, '/stock/products', 'ok', 'Wiped. Import your Toast Items.csv again.'); }
+    catch (err) { bounce(res, '/stock/golive', 'error', err.message); }
   });
 
   app.post('/stock/golive/sync', inv, upload.single('csv'), (req, res) => {

@@ -234,28 +234,7 @@ function open(dbPath = DEFAULT_PATH) {
   ensureColumn('vendors', 'confirmation_trust', "TEXT NOT NULL DEFAULT 'verify'");
   ensureColumn('orders', 'received_by', 'TEXT');
   for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
-  runDataFixes(db);
   return makeLedger(db);
-}
-
-// One-time corrections to data written by earlier versions. Each runs once (recorded in meta),
-// so a value the owner later sets by hand is never overwritten.
-function runDataFixes(db) {
-  db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)');
-  const done = (key) => !!db.prepare('SELECT 1 FROM meta WHERE key = ?').get(key);
-  const mark = (key) => db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run(key, String(Date.now()));
-  // A double is a 2.5 oz pour against a 1.5 oz single (not two singles); draft sizes are 19.2 oz imperial pints (not 16 oz).
-  if (!done('pour_sizes_v1')) {
-    db.transaction(() => {
-      db.prepare("UPDATE pos_items SET servings_per_sale = 2.5 / 1.5 WHERE toast_item_name LIKE 'DBL%' AND servings_per_sale = 2").run();
-      const rows = db.prepare("SELECT pi.id, pi.toast_item_name, pi.servings_per_sale FROM pos_items pi JOIN products p ON p.id = pi.product_id WHERE p.category = 'draft'").all();
-      for (const r of rows) {
-        const oz = Number((r.toast_item_name.match(/(\d+(?:\.\d+)?)\s*oz/i) || [])[1]);
-        if (oz && Math.abs(r.servings_per_sale - oz / 16) < 1e-9) db.prepare('UPDATE pos_items SET servings_per_sale = ? WHERE id = ?').run(oz / 19.2, r.id);
-      }
-      mark('pour_sizes_v1');
-    })();
-  }
 }
 
 function makeLedger(db) {
@@ -645,6 +624,15 @@ function makeLedger(db) {
 
   const listIgnored = () => db.prepare('SELECT toast_item_name FROM pos_ignored').all().map((r) => r.toast_item_name);
 
+  // Wipes everything except vendors. Only allowed before the starting count, so it can't destroy real history.
+  function resetBeforeCount() {
+    if (db.prepare("SELECT 1 FROM counts WHERE status = 'finalized'").get()) throw new Error('A count has already been finalized, so the data can no longer be wiped. Archive items instead.');
+    db.transaction(() => {
+      for (const t of ['order_issues', 'order_confirmation_lines', 'order_confirmations', 'order_lines', 'orders', 'idle_requests', 'sales_import_lines', 'sales_imports',
+        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
+    })();
+  }
+
   function ignorePosItem(name) {
     const n = String(name || '').trim();
     if (!n) throw new Error('Missing item name.');
@@ -682,7 +670,7 @@ function makeLedger(db) {
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
     mapPosItem, listPosItems, unmapPosItem,
-    importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
+    importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, resetBeforeCount, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
     receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
   };
