@@ -43,7 +43,7 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
   const ledgerNote = opts.ledger
     ? '\n\nEXTRA RULES FOR THIS VENUE (these override the skip rules above): DO include draft/keg ' +
       'lines as countable products: set "count" to the number of kegs received and "kegSize" to one of ' +
-      '"half barrel", "quarter barrel", "sixtel", "other" (leave out deposit and rental lines). ' +
+      '"half barrel", "sixtel", "quarter barrel", "other" (leave out deposit and rental lines). ' +
       'Also add to EVERY line object: "lineTotal" (the extended price billed for that line in dollars, ' +
       'a number, or null), "invoiceNumber" (the invoice/ticket number printed on the document, or ""), ' +
       '"invoiceDate" (yyyy-mm-dd, or ""), and "vendor" (the distributor/seller name at the top, or ""). ' +

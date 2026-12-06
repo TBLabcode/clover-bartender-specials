@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS products (
   name TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT 'other',
   unit_label TEXT NOT NULL DEFAULT 'bottle',     -- what a purchased/counted unit is: bottle, can, keg...
-  servings_per_unit REAL NOT NULL DEFAULT 1,     -- servings in one unit (bottle=17, keg=124 pints, can=1)
+  servings_per_unit REAL NOT NULL DEFAULT 1,     -- servings in one unit (bottle=17, half-barrel keg=103 imperial pints, can=1)
   units_per_case INTEGER,                        -- units in a case, if bought by the case
   size_ml INTEGER,
   cost_cents_per_unit INTEGER,                   -- latest known cost of one unit

@@ -11,7 +11,8 @@ const DATA_DIR = path.join(__dirname, '..', 'data');
 const INVOICE_DIR = path.join(DATA_DIR, 'invoices');
 
 const CATEGORY_LABELS = { liquor: 'Liquor', beer: 'Beer (cans & bottles)', draft: 'Draft (kegs)', wine: 'Wine', cider: 'Cider', mixer: 'Mixers', other: 'Other' };
-const KEG_PINTS = { 'half barrel': 124, 'quarter barrel': 62, sixtel: 41, other: 124 };
+// Imperial pints (19.2 oz): half barrel 1984 oz -> 103, sixtel 661 oz -> 34, quarter 992 oz -> 51
+const KEG_PINTS = { 'half barrel': 103, 'quarter barrel': 51, sixtel: 34, other: 103 };
 
 const BEER_RX = /\b(pbr|pabst|michelob|ultra|miller|lite|high life|mgd|bud|budweiser|busch|coors|banquet|corona|modelo|pacifico|dos equis|heineken|stella|guinness|yuengling|natural|natty|blue moon|sam adams|yuengling|white claw|truly|seltzer|cider|ipa|lager|ale|stout|pilsner|beer|hard)\b/i;
 
@@ -60,7 +61,7 @@ function guessProduct(name, hint = '', sizeMl = null, kegSize = null) {
   const h = String(hint || '').toLowerCase();
   const oz = (n.match(/(\d+(?:\.\d+)?)\s*oz/i) || [])[1];
   if (kegSize || h.includes('draft') || /\bkeg\b/i.test(n)) {
-    const pints = KEG_PINTS[kegSize || 'half barrel'] || 124;
+    const pints = KEG_PINTS[kegSize || 'half barrel'] || 103;
     return { category: 'draft', unitLabel: 'keg', servingsPerUnit: pints, servingsPerSale: oz ? Number(oz) / 16 : 1 };
   }
   if (h.includes('wine')) return { category: 'wine', unitLabel: 'bottle', servingsPerUnit: 5, servingsPerSale: 1 };
@@ -235,7 +236,7 @@ ${actorNavHtml(req.actor)}
     const result = ledger.importProducts(toAdd);
     bounce(res, '/stock/products', 'ok',
       `Imported ${result.added.length} products. Skipped ${skippedLow} that sold under ${minQty} and ${skippedKnown} already here` +
-      `${result.skipped.length ? `, ${result.skipped.length} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume a half barrel.`);
+      `${result.skipped.length ? `, ${result.skipped.length} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
   });
 
   app.get('/stock/products/:id', inv, (req, res) => {
