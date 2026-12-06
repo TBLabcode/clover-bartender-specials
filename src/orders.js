@@ -12,7 +12,7 @@ const MIN_HISTORY_DAYS = 7;       // need a week of sales before trusting usage
 const USAGE_WINDOW_DAYS = 56;     // look at the last eight weeks of imports
 const CASE_CATEGORIES = ['beer', 'cider'];
 
-function makeOrders(ledger) {
+function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   const db = ledger.db;
   const now = () => Date.now();
   const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -38,7 +38,7 @@ function makeOrders(ledger) {
     const map = new Map();
     const rows = db.prepare(`SELECT l.product_id, SUM(l.units * p.servings_per_unit) AS servings
       FROM order_lines l JOIN orders o ON o.id = l.order_id JOIN products p ON p.id = l.product_id
-      WHERE o.status = 'placed' GROUP BY l.product_id`).all();
+      WHERE o.status IN ('pending','approved','placed') GROUP BY l.product_id`).all();
     for (const r of rows) map.set(r.product_id, r.servings);
     return map;
   }
@@ -114,7 +114,7 @@ function makeOrders(ledger) {
   }
 
   function getOrder(id) {
-    const o = db.prepare(`SELECT o.*, v.name AS vendor_name, v.order_method, v.order_day, v.minimum_cents FROM orders o
+    const o = db.prepare(`SELECT o.*, v.name AS vendor_name, v.order_method, v.order_day, v.minimum_cents, v.rep_email, v.account_number FROM orders o
       JOIN vendors v ON v.id = o.vendor_id WHERE o.id = ?`).get(id);
     if (!o) return null;
     const lines = db.prepare(`SELECT l.*, p.name, p.unit_label, p.units_per_case, p.category FROM order_lines l
@@ -127,18 +127,107 @@ function makeOrders(ledger) {
       (SELECT COUNT(*) FROM order_lines l WHERE l.order_id = o.id) AS line_count
     FROM orders o JOIN vendors v ON v.id = o.vendor_id ORDER BY o.id DESC LIMIT ?`).all(limit);
 
+  // Manual orders (portal / phone) are placed by a person; this records that they did.
   function markPlaced(id, user = null) {
-    const r = db.prepare("UPDATE orders SET status = 'placed', placed_by = ?, placed_at = ? WHERE id = ? AND status = 'draft'").run(user, now(), id);
-    if (!r.changes) throw new Error('Only a draft order can be marked as placed.');
+    const r = db.prepare("UPDATE orders SET status = 'placed', placed_by = ?, placed_at = ? WHERE id = ? AND status IN ('draft','approved')").run(user, now(), id);
+    if (!r.changes) throw new Error('Only a draft or approved order can be marked as placed.');
   }
   function cancelOrder(id) {
-    const r = db.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ? AND status IN ('draft','placed')").run(id);
+    const r = db.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ? AND status IN ('draft','pending','approved','placed')").run(id);
     if (!r.changes) throw new Error('That order cannot be cancelled.');
   }
   // Marks an order delivered by hand (no invoice photo).
   function markReceived(id) {
-    const r = db.prepare("UPDATE orders SET status = 'received', received_at = ? WHERE id = ? AND status = 'placed'").run(now(), id);
-    if (!r.changes) throw new Error('Only a placed order can be marked as received.');
+    const r = db.prepare("UPDATE orders SET status = 'received', received_at = ? WHERE id = ? AND status IN ('approved','placed')").run(now(), id);
+    if (!r.changes) throw new Error('Only an approved or placed order can be marked as received.');
+  }
+
+  // ---------- approval ----------
+  function requestApproval(id, user = null) {
+    const o = getOrder(id);
+    if (!o) throw new Error('Order not found.');
+    if (o.lines.length === 0) throw new Error('That order has no items.');
+    const r = db.prepare("UPDATE orders SET status = 'pending', requested_by = ?, requested_at = ? WHERE id = ? AND status = 'draft'").run(user, now(), id);
+    if (!r.changes) throw new Error('Only a draft order can be sent for approval.');
+    return getOrder(id);
+  }
+
+  // The text owners receive. link is optional (the order page).
+  function approvalText(order, link = '') {
+    const qty = (l) => (l.units_per_case && CASE_CATEGORIES.includes(l.category) && l.units % l.units_per_case === 0
+      ? `${l.units / l.units_per_case}cs` : `${l.units}`);
+    const top = order.lines.slice(0, 6).map((l) => `${qty(l)} ${l.name}`).join(', ');
+    const more = order.lines.length > 6 ? ` +${order.lines.length - 6} more` : '';
+    const how = order.order_method === 'email' && order.rep_email ? `emails it to ${order.rep_email}` : 'marks it approved (you place it)';
+    return `${venueName ? `${venueName}: ` : ''}Order ${codeOf(order.id)} for ${order.vendor_name}: ${order.lines.length} items, about $${(order.totalCents / 100).toFixed(2)}${order.unknownCost ? ` (+${order.unknownCost} with no cost)` : ''}.\n${top}${more}\n` +
+      `${link ? `Review: ${link}\n` : ''}Reply YES ${codeOf(order.id)} to approve (${how}) or NO ${codeOf(order.id)} to cancel.`;
+  }
+  const codeOf = (id) => `O${id}`;
+
+  function composeEmail(order) {
+    const v = order;
+    const body = [
+      'Hello,', '',
+      `Please place this order for ${venueName || 'us'}${v.account_number ? ` (account ${v.account_number})` : ''}:`, '',
+      ...order.lines.map((l) => `${lineQtyText(l)} - ${l.name}`), '',
+      'Please reply to confirm, and let us know about anything out of stock or on allocation.', '',
+      'Thank you,', venueName || '',
+    ].join('\n');
+    return { to: order.rep_email, cc: process.env.ORDER_EMAIL_CC || '', subject: `Order from ${venueName || 'our bar'} - ${new Date().toISOString().slice(0, 10)}`, text: body };
+  }
+  function lineQtyText(l) {
+    if (l.units_per_case && CASE_CATEGORIES.includes(l.category) && l.units % l.units_per_case === 0) {
+      const c = l.units / l.units_per_case;
+      return `${c} case${c === 1 ? '' : 's'} (${l.units} ${l.unit_label}s)`;
+    }
+    return `${l.units} ${l.unit_label}${l.units === 1 ? '' : 's'}`;
+  }
+
+  // Owner said yes. Marks it approved, then emails the rep when the vendor takes email orders.
+  // Exactly one caller can win the pending -> approved step, so an order is never sent twice.
+  async function approve(id, user = null) {
+    const claimed = db.prepare("UPDATE orders SET status = 'approved', approved_by = ?, approved_at = ?, send_error = NULL WHERE id = ? AND status = 'pending'").run(user, now(), id);
+    const o = getOrder(id);
+    if (!o) return { ok: false, error: 'Order not found.' };
+    if (!claimed.changes) return { ok: false, already: o.status, by: o.approved_by, order: o };
+    return dispatch(id, user);
+  }
+
+  // Sends an approved order to the rep (also used to retry after a failure).
+  async function dispatch(id, user = null) {
+    const o = getOrder(id);
+    if (!o || o.status !== 'approved') return { ok: false, error: 'Only an approved order can be sent.', order: o };
+    if (o.order_method !== 'email' || !o.rep_email) return { ok: true, sent: false, manual: true, order: o };
+    if (!mailer) return { ok: true, sent: false, order: o, error: 'Email is not available on this server.' };
+    // One sender at a time: a second tap (or text) while the email is going out does nothing.
+    const claim = db.prepare("UPDATE orders SET send_error = '__sending__' WHERE id = ? AND status = 'approved' AND sent_at IS NULL AND COALESCE(send_error, '') <> '__sending__'").run(id);
+    if (!claim.changes) return { ok: false, error: 'That order is already being sent or was sent.', order: o };
+    const res = await mailer.sendMail({ ...composeEmail(o), replyTo: process.env.ORDER_REPLY_TO || undefined });
+    if (!res.ok) {
+      db.prepare('UPDATE orders SET send_error = ? WHERE id = ?').run(res.error, id);
+      return { ok: true, sent: false, error: res.error, order: getOrder(id) };
+    }
+    db.prepare("UPDATE orders SET status = 'placed', placed_by = ?, placed_at = ?, sent_at = ?, send_error = NULL WHERE id = ?").run(user, now(), now(), id);
+    return { ok: true, sent: true, order: getOrder(id) };
+  }
+
+  // One line for everyone who needs to know how an approval or denial turned out.
+  function outcomeText(result, decision, who) {
+    if (result.already) return `Order ${codeOf(result.order.id)} was already ${result.already}${result.by ? ` by ${result.by}` : ''}.`;
+    if (!result.ok) return result.error;
+    const o = result.order; const tag = `Order ${codeOf(o.id)} (${o.vendor_name})`;
+    if (decision === 'NO') return `${tag} was cancelled by ${who}.`;
+    if (result.sent) return `${tag} approved by ${who} and emailed to ${o.rep_email}.`;
+    if (result.manual) return `${tag} approved by ${who}. ${o.vendor_name} takes ${o.order_method === 'portal' ? 'portal' : o.order_method === 'phone' ? 'phone' : 'email'} orders, so place it yourself, then mark it placed on the order page.\n\n${orderText(o)}`;
+    return `${tag} approved by ${who}, but it was NOT emailed: ${result.error || 'unknown problem'} Open the order page to try again.`;
+  }
+
+  function deny(id, user = null) {
+    const o = getOrder(id);
+    if (!o) return { ok: false, error: 'Order not found.' };
+    const r = db.prepare("UPDATE orders SET status = 'cancelled', approved_by = ?, approved_at = ? WHERE id = ? AND status = 'pending'").run(user, now(), id);
+    if (!r.changes) return { ok: false, already: o.status, by: o.approved_by, order: o };
+    return { ok: true, order: getOrder(id) };
   }
 
   // Plain text to paste into an email or read to a rep.
@@ -153,7 +242,7 @@ function makeOrders(ledger) {
     return [`Order for ${order.vendor_name}`, '', ...order.lines.map((l) => `${qty(l)} - ${l.name}`)].join('\n');
   }
 
-  return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, SAFETY, MIN_HISTORY_DAYS };
+  return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf, SAFETY, MIN_HISTORY_DAYS };
 }
 
 module.exports = { makeOrders };

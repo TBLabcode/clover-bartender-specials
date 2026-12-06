@@ -98,7 +98,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 
 function mount(app, deps) {
   const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '' } = deps;
-  const orders = makeOrders(ledger);
+  const orders = deps.orders || makeOrders(ledger, { venueName });
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
   const can = (req, key) => req.actor.isOwner || !!(req.actor.permissions && req.actor.permissions[key]);
@@ -533,13 +533,16 @@ ${actorNavHtml(req.actor)}
         <label>Delivery takes <input name="leadDays" type="number" min="0" max="14" value="${v.lead_days ?? 2}" class="qty" style="width:60px" /> days</label>
         <label>Order minimum $ <input name="minimum" type="number" step="1" min="0" value="${v.minimum_cents ? v.minimum_cents / 100 : ''}" class="qty" /></label>
       </div>
-      <div class="row-form"><input name="notes" placeholder="Notes (rep name, email, cut-off time)" value="${esc(v.notes || '')}" style="flex:1;min-width:200px" /></div>
+      <div class="row-form"><input name="repEmail" type="email" placeholder="Rep email (approved orders are emailed here)" value="${esc(v.rep_email || '')}" style="flex:1;min-width:200px" />
+        <input name="accountNumber" placeholder="Account #" value="${esc(v.account_number || '')}" size="12" /></div>
+      <div class="row-form"><input name="notes" placeholder="Notes (rep name, cut-off time)" value="${esc(v.notes || '')}" style="flex:1;min-width:200px" /></div>
       <button type="submit">${v.id ? 'Save' : 'Add vendor'}</button>
     </form>`;
   const readVendor = (b) => ({
     name: String(b.name || '').trim(), orderMethod: METHODS[b.orderMethod] ? b.orderMethod : 'email',
     orderDay: DAYS.includes(b.orderDay) ? b.orderDay : null, leadDays: Math.max(0, Math.min(14, parseInt(b.leadDays, 10) || 0)),
     minimumCents: b.minimum ? Math.round(parseFloat(b.minimum) * 100) : 0, notes: String(b.notes || '').trim() || null,
+    repEmail: String(b.repEmail || '').trim() || null, accountNumber: String(b.accountNumber || '').trim() || null,
   });
 
   app.get('/stock/vendors', inv, (req, res) => {
@@ -563,7 +566,7 @@ ${actorNavHtml(req.actor)}
       const v = readVendor(req.body);
       if (!v.name) throw new Error('A vendor needs a name.');
       if (req.body.id) ledger.updateVendor(Number(req.body.id), v);
-      else ledger.upsertVendor(v);
+      else { if (v.repEmail && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(v.repEmail)) throw new Error('That rep email does not look right.'); ledger.upsertVendor(v); }
       bounce(res, '/stock/vendors', 'ok', `Saved ${v.name}.`);
     } catch (err) { bounce(res, '/stock/vendors', 'error', err.message); }
   });
@@ -609,7 +612,7 @@ ${actorNavHtml(req.actor)}
         <p class="subtitle" style="margin-top:0">${v.lines.length} item${v.lines.length === 1 ? '' : 's'} · about ${money(v.totalCents)}${v.unknownCost ? ` (+${v.unknownCost} with no cost)` : ''}${v.vendor.order_day ? ` · order ${esc(v.vendor.order_day)}` : ''}</p>
         ${v.shortOfMinimumCents ? `<div class="error-banner">${money(v.shortOfMinimumCents)} under this vendor's ${money(v.vendor.minimum_cents)} minimum.</div>` : ''}
         <table class="stock"><tr><th>Product</th><th class="num">Order</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
-        <p><button type="submit">Save as draft order</button></p></form>`;
+        <p><button type="submit" name="then" value="approve">Save and text owners for approval</button> <button type="submit" class="secondary-btn">Save as draft</button></p></form>`;
     }).join('');
     const noVendorHtml = sug.noVendor.length ? `<details open><summary><strong>${sug.noVendor.length} items need ordering but have no vendor</strong></summary>
       <p class="subtitle"><a href="/stock/vendors">Assign them to a vendor</a> and they will join that vendor's order.</p>
@@ -636,8 +639,46 @@ ${actorNavHtml(req.actor)}
         vendorId: Number(req.body.vendorId), user: req.actor.name,
         lines: pids.map((pid, i) => ({ productId: Number(pid), units: Number(units[i]) })),
       });
+      if (req.body.then === 'approve') return requestApprovalFor(req, res, id);
       res.redirect(`/stock/orders/${id}`);
     } catch (err) { bounce(res, '/stock/orders', 'error', err.message); }
+  });
+
+  // Marks the order pending and texts every owner for a yes or no.
+  async function requestApprovalFor(req, res, id) {
+    try {
+      const o = orders.requestApproval(id, req.actor.name);
+      const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0];
+      const link = `${proto}://${req.get('host')}/stock/orders/${id}`;
+      if (notifyOwners) await notifyOwners(orders.approvalText(o, link));
+      bounce(res, `/stock/orders/${id}`, 'ok', 'Sent to the owners for approval.');
+    } catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
+  }
+  app.post('/stock/orders/:id/request', inv, (req, res) => requestApprovalFor(req, res, Number(req.params.id)));
+
+  // Owners can also answer on the page (managers cannot approve spending).
+  const ownerOnly = (req, res, id) => {
+    if (req.actor.isOwner) return true;
+    bounce(res, `/stock/orders/${id}`, 'error', 'Only an owner can approve or cancel an order that is waiting for approval.');
+    return false;
+  };
+  async function settleFromPage(req, res, decision) {
+    const id = Number(req.params.id);
+    if (!ownerOnly(req, res, id)) return;
+    try {
+      const result = decision === 'YES' ? await orders.approve(id, req.actor.name) : orders.deny(id, req.actor.name);
+      const text = orders.outcomeText(result, decision, req.actor.name);
+      if (result.ok && notifyOwners) await notifyOwners(text).catch(() => {});
+      bounce(res, `/stock/orders/${id}`, result.ok && !(result.sent === false && result.error) ? 'ok' : 'error', text.split('\n')[0]);
+    } catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
+  }
+  app.post('/stock/orders/:id/approve', inv, (req, res) => settleFromPage(req, res, 'YES'));
+  app.post('/stock/orders/:id/deny', inv, (req, res) => settleFromPage(req, res, 'NO'));
+  app.post('/stock/orders/:id/resend', inv, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!ownerOnly(req, res, id)) return;
+    const result = await orders.dispatch(id, req.actor.name);
+    bounce(res, `/stock/orders/${id}`, result.sent ? 'ok' : 'error', result.sent ? `Emailed to ${result.order.rep_email}.` : (result.error || 'Not sent.'));
   });
 
   app.get('/stock/orders/:id', inv, (req, res) => {
@@ -654,8 +695,14 @@ ${actorNavHtml(req.actor)}
       <h3>To send</h3>
       <p class="subtitle">${esc(METHODS[o.order_method] || '')}${o.order_day ? ` · ${esc(o.order_day)}` : ''}. Copy this into the email or portal, then mark it placed so next week's suggestions count it as on its way.</p>
       <textarea readonly rows="${Math.min(20, o.lines.length + 3)}" style="width:100%" onclick="this.select()">${esc(orders.orderText(o))}</textarea>
-      <p>${o.status === 'draft' ? btn('placed', 'Mark as placed') : ''}${o.status === 'placed' ? btn('received', 'Mark as received', 'secondary-btn') : ''}
-        ${['draft', 'placed'].includes(o.status) ? btn('cancel', 'Cancel order', 'danger', 'Cancel this order?') : ''}</p>
+      ${o.status === 'draft' ? `<p class="subtitle">${o.order_method === 'email' && o.rep_email ? `Once an owner approves, it is emailed to ${esc(o.rep_email)}.` : `${esc(o.vendor_name)} has no rep email set (or takes ${esc(o.order_method)} orders), so after approval you place it yourself.`}</p>` : ''}
+      ${o.status === 'pending' ? `<div class="error-banner">Waiting for an owner. Texted ${esc(new Date(o.requested_at).toISOString().slice(0, 16).replace('T', ' '))} UTC by ${esc(o.requested_by || '')}.</div>` : ''}
+      ${o.status === 'approved' && o.send_error && o.send_error !== '__sending__' ? `<div class="error-banner">Approved by ${esc(o.approved_by || '')}, but not emailed: ${esc(o.send_error)}</div>` : ''}
+      <p>${o.status === 'draft' ? btn('request', 'Send to owners for approval') : ''}
+        ${o.status === 'pending' && req.actor.isOwner ? btn('approve', o.order_method === 'email' && o.rep_email ? 'Approve and email rep' : 'Approve') + btn('deny', 'Cancel', 'secondary-btn') : ''}
+        ${o.status === 'approved' && o.order_method === 'email' && o.rep_email && req.actor.isOwner && !o.sent_at ? btn('resend', 'Email the rep again') : ''}
+        ${['draft', 'approved'].includes(o.status) ? btn('placed', o.status === 'draft' ? 'I placed it myself' : 'Mark as placed', 'secondary-btn') : ''}${o.status === 'placed' ? btn('received', 'Mark as received', 'secondary-btn') : ''}
+        ${['draft', 'pending', 'approved', 'placed'].includes(o.status) ? btn('cancel', 'Cancel order', 'danger', 'Cancel this order?') : ''}</p>
       <p><a href="/stock/orders">Back to weekly orders</a></p>`, { current: 'orders' });
   });
   const orderAction = (name, fn, msg) => app.post(`/stock/orders/:id/${name}`, inv, (req, res) => {

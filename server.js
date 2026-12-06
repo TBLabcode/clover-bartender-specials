@@ -792,6 +792,26 @@ function handleIdleReply(owner, decision, code) {
   return `${decision === 'YES' ? 'Archived' : 'Keeping'}: ${names.join(', ')}.`;
 }
 
+// Order approvals: "YES O12" approves (and emails the rep when the vendor takes
+// email orders), "NO O12" cancels. Returns the reply text, or null when the
+// code isn't an order code so other reply types can take over.
+let stockOrders = null;
+async function handleOrderReply(owner, decision, code) {
+  if (!stockOrders || !code) return null;
+  const m = code.match(/^o(\d+)$/i);
+  if (!m) return null;
+  const id = Number(m[1]);
+  if (!stockOrders.getOrder(id)) return 'No matching order. Check the code in the text, e.g. YES O12.';
+  const result = decision === 'YES' ? await stockOrders.approve(id, owner.name) : stockOrders.deny(id, owner.name);
+  const text = stockOrders.outcomeText(result, decision, owner.name);
+  if (result.ok) {
+    // Tell the other owners what happened; the replier gets it as the reply.
+    const others = db.getOwners().filter((o) => o.id !== owner.id);
+    await Promise.allSettled(others.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+  }
+  return text;
+}
+
 // An owner's YES/NO reply to a manual special request. Returns true if the
 // code matched a pending special (and was handled), false to let the caller
 // carry on with other kinds of replies.
@@ -2720,6 +2740,11 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   const bartender = db.findBartenderByPhone(from);
   const owner = db.findOwnerByPhone(from);
 
+  // Owners approve or cancel a weekly order ("YES O12" / "NO O12").
+  if (owner && decision) {
+    const orderReply = await handleOrderReply(owner, decision, code);
+    if (orderReply) return res.send(sms.shiftReplyTwiml(orderReply));
+  }
   // Owners answer idle-item questions ("YES I12" / "NO ALL").
   if (owner && decision) {
     const idleReply = handleIdleReply(owner, decision, code);
@@ -2856,8 +2881,9 @@ let runIdleCheck = null;
 if (LEDGER_ENABLED) {
   const stockLedger = require('./src/ledger').open();
   stockIdle = require('./src/idle').makeIdle(stockLedger);
+  stockOrders = require('./src/orders').makeOrders(stockLedger, { mailer: require('./src/mailer'), venueName: VENUE_NAME });
   require('./src/stock-routes').mount(app, {
-    ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS,
+    ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders,
     notifyOwners: (text) => sms.notifyOwnersShift(text),
     venueName: VENUE_NAME,
     registerIdleJob: (fn) => { runIdleCheck = fn; },

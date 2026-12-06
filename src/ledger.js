@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS vendors (
   order_day TEXT,                                -- the weekly order day, e.g. 'monday'
   minimum_cents INTEGER NOT NULL DEFAULT 0,
   notes TEXT,
-  lead_days INTEGER NOT NULL DEFAULT 2           -- days from ordering to delivery
+  lead_days INTEGER NOT NULL DEFAULT 2,          -- days from ordering to delivery
+  rep_email TEXT,                                -- where an approved order is emailed
+  account_number TEXT                            -- our account with this vendor, shown on the order
 );
 
 CREATE TABLE IF NOT EXISTS products (
@@ -114,7 +116,8 @@ CREATE TABLE IF NOT EXISTS count_lines (
   UNIQUE(count_id, product_id)
 );
 
--- Weekly purchase orders. draft -> placed (owner sent it) -> received (an invoice from that vendor arrived).
+-- Weekly purchase orders. draft -> pending (waiting for an owner's OK) -> approved -> placed (sent to the
+-- vendor) -> received (an invoice from that vendor arrived). Cancelled can happen before it is received.
 CREATE TABLE IF NOT EXISTS orders (
   id INTEGER PRIMARY KEY,
   vendor_id INTEGER NOT NULL REFERENCES vendors(id),
@@ -125,7 +128,13 @@ CREATE TABLE IF NOT EXISTS orders (
   placed_by TEXT,
   placed_at INTEGER,
   received_at INTEGER,
-  received_invoice_id INTEGER
+  received_invoice_id INTEGER,
+  requested_by TEXT,
+  requested_at INTEGER,
+  approved_by TEXT,
+  approved_at INTEGER,
+  sent_at INTEGER,
+  send_error TEXT
 );
 CREATE TABLE IF NOT EXISTS order_lines (
   id INTEGER PRIMARY KEY,
@@ -182,9 +191,14 @@ function open(dbPath = DEFAULT_PATH) {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('vendors') WHERE name = 'lead_days'").get()) {
-    db.exec('ALTER TABLE vendors ADD COLUMN lead_days INTEGER NOT NULL DEFAULT 2');
-  }
+  // Databases created by earlier versions get the newer columns.
+  const ensureColumn = (table, col, ddl) => {
+    if (!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+  };
+  ensureColumn('vendors', 'lead_days', 'INTEGER NOT NULL DEFAULT 2');
+  ensureColumn('vendors', 'rep_email', 'TEXT');
+  ensureColumn('vendors', 'account_number', 'TEXT');
+  for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
   return makeLedger(db);
 }
 
@@ -193,23 +207,24 @@ function makeLedger(db) {
   const round = (n) => Math.round(n * 1000) / 1000;
 
   // ---------- vendors ----------
-  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null, leadDays = 2 }) {
+  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null, leadDays = 2, repEmail = null, accountNumber = null }) {
     const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
     if (existing) {
-      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=? WHERE id=?')
-        .run(orderMethod, orderDay, minimumCents, notes, leadDays, existing.id);
+      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=? WHERE id=?')
+        .run(orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber, existing.id);
       return existing.id;
     }
-    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes, lead_days) VALUES (?,?,?,?,?,?)')
-      .run(name, orderMethod, orderDay, minimumCents, notes, leadDays).lastInsertRowid;
+    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes, lead_days, rep_email, account_number) VALUES (?,?,?,?,?,?,?,?)')
+      .run(name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber).lastInsertRowid;
   }
   const getVendor = (id) => db.prepare('SELECT * FROM vendors WHERE id = ?').get(id) || null;
-  function updateVendor(id, { name, orderMethod, orderDay, minimumCents, notes, leadDays }) {
+  function updateVendor(id, { name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber }) {
     if (!getVendor(id)) throw new Error('Unknown vendor.');
     if (!String(name || '').trim()) throw new Error('A vendor needs a name.');
+    if (repEmail && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(repEmail)) throw new Error('That rep email does not look right.');
     try {
-      db.prepare('UPDATE vendors SET name=?, order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=? WHERE id=?')
-        .run(String(name).trim(), orderMethod || 'email', orderDay || null, minimumCents || 0, notes || null, leadDays ?? 2, id);
+      db.prepare('UPDATE vendors SET name=?, order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=? WHERE id=?')
+        .run(String(name).trim(), orderMethod || 'email', orderDay || null, minimumCents || 0, notes || null, leadDays ?? 2, repEmail || null, accountNumber || null, id);
     } catch (err) {
       if (/UNIQUE/.test(err.message)) throw new Error(`There is already a vendor named "${name}".`);
       throw err;
@@ -323,8 +338,8 @@ function makeLedger(db) {
         summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id), created: !!line.newProduct });
       }
       // The oldest order we are waiting on from this vendor has now arrived.
-      const waiting = db.prepare(`SELECT id FROM orders WHERE status = 'placed'
-        AND vendor_id = (SELECT id FROM vendors WHERE name = ?) ORDER BY placed_at LIMIT 1`).get(vendorName);
+      const waiting = db.prepare(`SELECT id FROM orders WHERE status IN ('approved','placed')
+        AND vendor_id = (SELECT id FROM vendors WHERE name = ?) ORDER BY COALESCE(placed_at, approved_at) LIMIT 1`).get(vendorName);
       if (waiting) db.prepare("UPDATE orders SET status = 'received', received_at = ?, received_invoice_id = ? WHERE id = ?").run(now(), invoiceId, waiting.id);
       return { invoiceId, summary };
     });
