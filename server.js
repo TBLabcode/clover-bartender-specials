@@ -15,6 +15,12 @@ const rateLimit = require('express-rate-limit');
 
 const clover = require('./src/pos'); // POS_PROVIDER-selected (clover default); name kept to avoid touching every call site
 const POS_ENABLED = clover.enabled !== false;
+// Manual specials: for a venue with no POS connection yet (POS_PROVIDER=none).
+// Bartenders request a special, owners approve by text, and the app tells the
+// owners exactly what to change by hand in the POS, then reminds them at 8am to
+// put it back. Off unless SPECIALS_MODE=manual, so other venues are unaffected.
+const SPECIALS_MANUAL = !POS_ENABLED && (process.env.SPECIALS_MODE || '').toLowerCase() === 'manual';
+const SPECIALS_ENABLED = POS_ENABLED || SPECIALS_MANUAL;
 const sms = require('./src/sms');
 const db = require('./src/db');
 const scheduler = require('./src/scheduler');
@@ -564,6 +570,7 @@ app.post('/consent', requireBartenderAuth, (req, res) => {
 // POS-backed screens are off when POS_PROVIDER=none.
 app.use(['/specials', '/inventory'], (req, res, next) => {
   if (POS_ENABLED) return next();
+  if (SPECIALS_MANUAL && req.baseUrl === '/specials') return next();
   res.status(404).send('Not available — this venue has no POS connected yet.');
 });
 
@@ -585,7 +592,7 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         <p class="subtitle">
           Signed in as ${req.bartender.name} · <a href="/logout">not you?</a>
         </p>
-        ${POS_ENABLED ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
+        ${SPECIALS_ENABLED ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
         <a href="/social/new" class="menu-link">Make a Social Post</a>
         <a href="/calendar" class="menu-link">Calendar</a>
         <a href="/shifts" class="menu-link">Get Shift Covered</a>
@@ -607,8 +614,204 @@ app.get('/logout', (req, res) => {
   res.redirect('/login');
 });
 
+// --- Manual specials (SPECIALS_MODE=manual): no POS item list, so the bartender
+// types the item and both prices. Owners are texted from the shift-coverage
+// number and reply YES/NO [code]; see /sms/shift-incoming. ---
+const MAX_SPECIAL_ROWS = 16;
+
+function manualSpecialsFormHtml(bartenderName, error) {
+  return `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>Submit a Special</title>
+      <link rel="stylesheet" href="/style.css" />
+    </head>
+    <body>
+      <div class="card">
+        <h1>Submit a special</h1>
+        <p class="subtitle">
+          Signed in as ${escapeHtml(bartenderName)} · <a href="/menu">Menu</a> · <a href="/logout">not you?</a>
+        </p>
+        ${error ? `<div class="error-banner">${escapeHtml(error)}</div>` : ''}
+        <form method="POST" action="/specials/new" id="specialForm">
+          <div id="itemRows"></div>
+          <button type="button" id="addRowBtn" class="secondary-btn">+ Add another item</button>
+          <button type="submit">Send for approval</button>
+        </form>
+      </div>
+      <script>
+        const MAX_ROWS = ${MAX_SPECIAL_ROWS};
+        const rowsContainer = document.getElementById('itemRows');
+        const addRowBtn = document.getElementById('addRowBtn');
+        let rowCount = 0;
+
+        function addRow() {
+          if (rowCount >= MAX_ROWS) return;
+          rowCount++;
+          const row = document.createElement('div');
+          row.className = 'item-row';
+          row.innerHTML = \`
+            <label>Item</label>
+            <input type="text" name="itemName" maxlength="60" placeholder="e.g. Draft IPA" required />
+            <label>Regular price ($)</label>
+            <input type="number" name="regularPrice" step="0.01" min="0" required />
+            <label>Special price ($)</label>
+            <input type="number" name="specialPrice" step="0.01" min="0" required />
+            <button type="button" class="remove-row-btn danger">Remove item</button>
+          \`;
+          rowsContainer.appendChild(row);
+          row.querySelector('.remove-row-btn').addEventListener('click', () => {
+            row.remove();
+            rowCount--;
+            updateRowControls();
+          });
+          updateRowControls();
+        }
+
+        function updateRowControls() {
+          addRowBtn.style.display = rowCount >= MAX_ROWS ? 'none' : 'block';
+          document.querySelectorAll('.remove-row-btn').forEach((btn) => {
+            btn.style.display = rowCount > 1 ? 'block' : 'none';
+          });
+        }
+
+        addRowBtn.addEventListener('click', addRow);
+        addRow();
+      </script>
+    </body>
+    </html>
+  `;
+}
+
+// The same item can only have one special pending at a time, matched on the
+// typed name with case and spacing ignored.
+function manualItemKey(name) {
+  return 'manual:' + String(name).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+async function submitManualSpecial(req, res) {
+  const back = (msg) => res.redirect('/specials/new?error=' + encodeURIComponent(msg));
+  const names = [].concat(req.body.itemName || []).map((n) => String(n).trim());
+  const regular = [].concat(req.body.regularPrice || []);
+  const special = [].concat(req.body.specialPrice || []);
+
+  if (names.length === 0 || names.some((n) => !n)) return back('Every item needs a name.');
+  if (names.length > MAX_SPECIAL_ROWS) return back(`You can submit at most ${MAX_SPECIAL_ROWS} items at once.`);
+  if (regular.length !== names.length || special.length !== names.length) return back('Every item needs both prices.');
+
+  const regularCents = regular.map(dollarsToCents);
+  const specialCents = special.map(dollarsToCents);
+  if (regularCents.some((c) => !Number.isFinite(c) || c <= 0) || specialCents.some((c) => !Number.isFinite(c) || c <= 0)) {
+    return back('Both prices must be positive numbers for every item.');
+  }
+
+  const keys = names.map(manualItemKey);
+  if (new Set(keys).size !== keys.length) return back('The same item was entered more than once.');
+  const pendingKeys = new Set(db.getPendingRequests().flatMap((r) => r.items.map((i) => i.itemId)));
+  if (keys.some((k) => pendingKeys.has(k))) {
+    return back('One of these items already has a special pending approval. Wait for it to be approved or denied first.');
+  }
+
+  const items = names.map((name, i) => ({
+    itemId: keys[i],
+    itemName: name,
+    originalPrice: regularCents[i],
+    specialPriceCents: specialCents[i],
+  }));
+  const request = {
+    id: shortId(),
+    bartenderName: req.bartender.name,
+    bartenderPhone: req.bartender.phone,
+    items,
+    createdAt: Date.now(),
+    manual: true,
+  };
+  db.addPendingRequest(request);
+
+  const itemLines = items
+    .map((i) => `- ${i.itemName} at ${formatMoney(i.specialPriceCents)} (normally ${formatMoney(i.originalPrice)})`)
+    .join('\n');
+  try {
+    await sms.notifyOwnersShift(
+      `${request.bartenderName} wants to special:\n${itemLines}\nReply YES ${request.id} to approve, or NO ${request.id} to deny.`
+    );
+  } catch (err) {
+    console.error('Failed to text owners about a special request:', err.message);
+  }
+
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>Sent</title>
+      <link rel="stylesheet" href="/style.css" />
+    </head>
+    <body>
+      <div class="card confirmation">
+        <div class="big">✅</div>
+        <p>Sent for approval. You'll get a text once an owner answers.</p>
+        <p><a href="/menu">Back to menu</a></p>
+      </div>
+    </body>
+    </html>
+  `);
+}
+
+// An owner's YES/NO reply to a manual special request. Returns true if the
+// code matched a pending special (and was handled), false to let the caller
+// carry on with other kinds of replies.
+async function handleManualSpecialReply(owner, decision, code) {
+  if (!SPECIALS_MANUAL || !code) return false;
+  const request = db.getPendingRequests().find((r) => r.manual && r.id.toLowerCase() === code.toLowerCase());
+  if (!request) return false;
+
+  db.removePendingRequest(request.id);
+  const names = request.items.map((i) => i.itemName).join(', ');
+  const attempt = (promise) => Promise.resolve(promise).catch((err) =>
+    console.error('Special notification failed:', err.message));
+
+  if (decision === 'NO') {
+    await attempt(sms.notifyOwnersShift(`${request.bartenderName}'s special (${names}) was denied by ${owner.name}.`));
+    if (request.bartenderPhone) {
+      await attempt(sms.sendShiftText(request.bartenderPhone, `Your special (${names}) was denied.`));
+    }
+    return true;
+  }
+
+  const lines = request.items
+    .map((i) => `- ${i.itemName}: ${formatMoney(i.specialPriceCents)} (normally ${formatMoney(i.originalPrice)})`)
+    .join('\n');
+  for (const item of request.items) {
+    db.addActiveSpecial({
+      itemId: item.itemId,
+      itemName: item.itemName,
+      originalPrice: item.originalPrice,
+      specialPriceCents: item.specialPriceCents,
+      bartenderName: request.bartenderName,
+      createdAt: Date.now(),
+      manual: true,
+    });
+  }
+  await attempt(sms.notifyOwnersShift(
+    `${request.bartenderName}'s special approved by ${owner.name}. Change these in Toast now:\n${lines}\nI'll remind you at 8am to put them back.`
+  ));
+  if (request.bartenderPhone) {
+    await attempt(sms.sendShiftText(
+      request.bartenderPhone,
+      `Your special was approved:\n${lines}\nAn owner will update Toast.`
+    ));
+  }
+  return true;
+}
+
 // --- GET /specials/new — the bartender-facing form ---
 app.get('/specials/new', requireBartenderAuth, requireCurrentConsent, async (req, res) => {
+  if (SPECIALS_MANUAL) return res.send(manualSpecialsFormHtml(req.bartender.name, req.query.error));
   try {
     const items = await clover.getItems();
     const itemsJson = JSON.stringify(
@@ -757,6 +960,7 @@ app.get('/specials/new', requireBartenderAuth, requireCurrentConsent, async (req
 
 // --- POST /specials/new — bartender submits the form (up to 16 items, one approval code) ---
 app.post('/specials/new', requireBartenderAuth, requireCurrentConsent, async (req, res) => {
+  if (SPECIALS_MANUAL) return submitManualSpecial(req, res);
   const bartenderName = req.bartender.name;
   const bartenderPhone = req.bartender.phone;
   const itemIds = [].concat(req.body.itemId || []).filter(Boolean);
@@ -2476,14 +2680,25 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   // \s* (not \s+) so "YES1"/"YES 1" both work — a bartender texting fast on
   // a phone keyboard won't always get the space in, and there's no reason
   // to bounce a perfectly clear reply just for missing it.
-  const match = body.match(/^YES\s*([a-zA-Z0-9]+)$/i) || body.match(/^YES$/i);
-  if (!match) {
-    return res.send(sms.shiftReplyTwiml('Reply "YES [code]" to take or approve a shift.'));
-  }
-  const code = match[1];
+  const match = body.match(/^(YES|NO)\s*([a-zA-Z0-9]+)$/i) || body.match(/^(YES|NO)$/i);
+  const decision = match ? match[1].toUpperCase() : null;
+  const code = match ? match[2] : undefined;
 
   const bartender = db.findBartenderByPhone(from);
   const owner = db.findOwnerByPhone(from);
+
+  // Owners can answer a manual special request with YES or NO.
+  if (owner && decision && (await handleManualSpecialReply(owner, decision, code))) {
+    return res.send('<Response></Response>');
+  }
+  if (owner && decision === 'NO') {
+    return res.send(sms.shiftReplyTwiml('No matching pending special found. Check the code in the text, e.g. NO a1b2c3.'));
+  }
+
+  // Everything below is about shift coverage, which only ever uses YES.
+  if (!match || decision !== 'YES') {
+    return res.send(sms.shiftReplyTwiml('Reply "YES [code]" to take or approve a shift.'));
+  }
 
   // The shift number is always required, even when only one shift is open:
   // a bare YES to an old text could otherwise claim or approve whatever

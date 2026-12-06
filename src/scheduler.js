@@ -109,8 +109,51 @@ async function sendDailyReport() {
   );
 }
 
+// --- Manual specials (SPECIALS_MODE=manual, no POS connected) ---
+// Nothing is changed in the POS automatically, so at 8am the owners are
+// reminded to set the prices back by hand, and requests left unanswered
+// from a previous day are auto-denied. Texts go out on the shift number.
+async function sendManualRevertReminder() {
+  const active = db.getActiveSpecials().filter((s) => s.manual);
+  if (active.length === 0) return;
+  const lines = active
+    .map((s) => `- ${s.itemName}: back to ${formatMoney(s.originalPrice)}`)
+    .join('\n');
+  db.clearActiveSpecials();
+  await sms.notifyOwnersShift(`Time to put specials back to regular price in Toast:\n${lines}`);
+}
+
+async function expireStaleManualRequests() {
+  const now = Date.now();
+  const stale = db.getPendingRequests().filter((r) => r.manual && now - r.createdAt > PENDING_REQUEST_TIMEOUT_MS);
+  for (const request of stale) {
+    db.removePendingRequest(request.id);
+    const itemNames = request.items.map((i) => i.itemName).join(', ');
+    await sms.notifyOwnersShift(`${request.bartenderName}'s special (${itemNames}) expired unanswered and was automatically denied.`);
+    if (request.bartenderPhone) {
+      await sms.sendShiftText(
+        request.bartenderPhone,
+        `Your special (${itemNames}) expired unanswered and was automatically denied. Feel free to resubmit.`
+      );
+    }
+  }
+}
+
 function start() {
   if (pos.enabled === false) {
+    if ((process.env.SPECIALS_MODE || '').toLowerCase() === 'manual') {
+      const manualTz = process.env.APP_TIMEZONE || 'America/New_York';
+      cron.schedule('0 8 * * *', () => {
+        sendManualRevertReminder().catch((err) =>
+          console.error('Error sending special revert reminder:', err.message)
+        );
+        expireStaleManualRequests().catch((err) =>
+          console.error('Error expiring stale special requests:', err.message)
+        );
+      }, { timezone: manualTz });
+      console.log(`Scheduler started for manual specials only (timezone: ${manualTz}).`);
+      return;
+    }
     console.log('Scheduler not started: POS_PROVIDER=none (no price reverts or sales reports).');
     return;
   }
@@ -137,4 +180,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, sendManualRevertReminder, expireStaleManualRequests };
