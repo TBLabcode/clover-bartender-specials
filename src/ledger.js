@@ -1,0 +1,374 @@
+// Local inventory ledger for venues whose POS has no inventory of its own
+// (Toast). Clover tracks stock itself, so Last Resort never uses this.
+//
+// The one rule: stock is NEVER stored as a number. It is the sum of the
+// `movements` rows for a product, so every change has a type, a reason and a
+// person, and a mistake can be traced and reversed instead of silently
+// overwritten.
+//
+// Quantities are stored in SERVINGS (a shot/pour, a can, a bottle of beer, a
+// pint of draft), the same unit the POS sells. Receipts and counts are entered
+// in packaging units (bottles, cases, kegs) and converted with
+// products.servings_per_unit, so a 750ml bottle poured at 1.5oz is ~17.
+
+const path = require('path');
+const fs = require('fs');
+const Database = require('better-sqlite3');
+
+const DEFAULT_PATH = process.env.INVENTORY_DB_PATH || path.join(__dirname, '..', 'data', 'inventory.sqlite');
+
+const MOVEMENT_TYPES = ['opening', 'receipt', 'sale', 'audit_adj', 'waste', 'transfer', 'correction'];
+const CATEGORIES = ['liquor', 'beer', 'draft', 'wine', 'cider', 'mixer', 'other'];
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS vendors (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  order_method TEXT NOT NULL DEFAULT 'email',   -- email | portal | phone
+  order_day TEXT,                                -- the weekly order day, e.g. 'monday'
+  minimum_cents INTEGER NOT NULL DEFAULT 0,
+  notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS products (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'other',
+  unit_label TEXT NOT NULL DEFAULT 'bottle',     -- what a purchased/counted unit is: bottle, can, keg...
+  servings_per_unit REAL NOT NULL DEFAULT 1,     -- servings in one unit (bottle=17, keg=124 pints, can=1)
+  units_per_case INTEGER,                        -- units in a case, if bought by the case
+  size_ml INTEGER,
+  cost_cents_per_unit INTEGER,                   -- latest known cost of one unit
+  par_servings REAL,                             -- weekly target stock, in servings
+  vendor_id INTEGER REFERENCES vendors(id),
+  toast_item_name TEXT,                          -- the POS item sold from this product (sales mapping)
+  servings_per_sale REAL NOT NULL DEFAULT 1,     -- servings one POS sale removes
+  archived_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS products_name_idx ON products(lower(name)) WHERE archived_at IS NULL;
+
+-- invoice code / printed name -> product, so a vendor's abbreviations are learned once
+CREATE TABLE IF NOT EXISTS product_aliases (
+  id INTEGER PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  vendor_id INTEGER REFERENCES vendors(id),
+  alias TEXT NOT NULL,                           -- lower-cased code or printed name
+  UNIQUE(vendor_id, alias)
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id INTEGER PRIMARY KEY,
+  vendor_id INTEGER REFERENCES vendors(id),
+  vendor_name TEXT,
+  invoice_number TEXT,
+  invoice_date TEXT,                             -- yyyy-mm-dd
+  total_cents INTEGER,
+  image_path TEXT,
+  created_by TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_dupe_idx ON invoices(vendor_name, invoice_number)
+  WHERE invoice_number IS NOT NULL AND invoice_number <> '';
+
+CREATE TABLE IF NOT EXISTS movements (
+  id INTEGER PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  qty REAL NOT NULL,                             -- servings; negative removes stock
+  type TEXT NOT NULL,
+  ref_type TEXT,                                 -- invoice | count | sales_import
+  ref_id INTEGER,
+  note TEXT,
+  user TEXT,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS movements_product_idx ON movements(product_id, ts);
+CREATE INDEX IF NOT EXISTS movements_ref_idx ON movements(ref_type, ref_id);
+
+CREATE TABLE IF NOT EXISTS counts (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,                            -- opening | audit
+  status TEXT NOT NULL DEFAULT 'open',           -- open | finalized | cancelled
+  blind INTEGER NOT NULL DEFAULT 1,
+  started_by TEXT,
+  finalized_by TEXT,
+  started_at INTEGER NOT NULL,
+  finalized_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS count_lines (
+  id INTEGER PRIMARY KEY,
+  count_id INTEGER NOT NULL REFERENCES counts(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  expected_servings REAL,                        -- snapshot when the count was finalized
+  counted_servings REAL NOT NULL,
+  UNIQUE(count_id, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS sales_imports (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,                          -- csv | api
+  range_start TEXT NOT NULL,
+  range_end TEXT NOT NULL,
+  file_hash TEXT,
+  imported_by TEXT,
+  imported_at INTEGER NOT NULL
+);
+`;
+
+function open(dbPath = DEFAULT_PATH) {
+  if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.exec(SCHEMA);
+  return makeLedger(db);
+}
+
+function makeLedger(db) {
+  const now = () => Date.now();
+  const round = (n) => Math.round(n * 1000) / 1000;
+
+  // ---------- vendors ----------
+  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null }) {
+    const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
+    if (existing) {
+      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=? WHERE id=?')
+        .run(orderMethod, orderDay, minimumCents, notes, existing.id);
+      return existing.id;
+    }
+    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes) VALUES (?,?,?,?,?)')
+      .run(name, orderMethod, orderDay, minimumCents, notes).lastInsertRowid;
+  }
+  const listVendors = () => db.prepare('SELECT * FROM vendors ORDER BY name').all();
+
+  // ---------- products ----------
+  function addProduct(p) {
+    if (!p.name || !String(p.name).trim()) throw new Error('A product needs a name.');
+    const category = CATEGORIES.includes(p.category) ? p.category : 'other';
+    const spu = Number(p.servingsPerUnit ?? 1);
+    if (!(spu > 0)) throw new Error('Servings per unit must be greater than zero.');
+    try {
+      return db.prepare(`INSERT INTO products
+        (name, category, unit_label, servings_per_unit, units_per_case, size_ml, cost_cents_per_unit,
+         par_servings, vendor_id, toast_item_name, servings_per_sale, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        String(p.name).trim(), category, p.unitLabel || (category === 'draft' ? 'keg' : 'bottle'), spu,
+        p.unitsPerCase ?? null, p.sizeMl ?? null, p.costCentsPerUnit ?? null, p.parServings ?? null,
+        p.vendorId ?? null, p.toastItemName || null, Number(p.servingsPerSale ?? 1), now()
+      ).lastInsertRowid;
+    } catch (err) {
+      if (/UNIQUE/.test(err.message)) throw new Error(`"${p.name}" is already a product.`);
+      throw err;
+    }
+  }
+
+  function updateProduct(id, fields) {
+    const map = {
+      name: 'name', category: 'category', unitLabel: 'unit_label', servingsPerUnit: 'servings_per_unit',
+      unitsPerCase: 'units_per_case', sizeMl: 'size_ml', costCentsPerUnit: 'cost_cents_per_unit',
+      parServings: 'par_servings', vendorId: 'vendor_id', toastItemName: 'toast_item_name',
+      servingsPerSale: 'servings_per_sale',
+    };
+    const sets = []; const vals = [];
+    for (const [k, col] of Object.entries(map)) {
+      if (k in fields) { sets.push(`${col} = ?`); vals.push(fields[k]); }
+    }
+    if (!sets.length) return;
+    db.prepare(`UPDATE products SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+  }
+
+  const archiveProduct = (id) => db.prepare('UPDATE products SET archived_at = ? WHERE id = ?').run(now(), id);
+  const unarchiveProduct = (id) => db.prepare('UPDATE products SET archived_at = NULL WHERE id = ?').run(id);
+  const getProduct = (id) => db.prepare('SELECT * FROM products WHERE id = ?').get(id) || null;
+
+  function listProducts({ includeArchived = false } = {}) {
+    return db.prepare(`SELECT p.*, v.name AS vendor_name,
+        COALESCE((SELECT SUM(qty) FROM movements m WHERE m.product_id = p.id), 0) AS stock_servings
+      FROM products p LEFT JOIN vendors v ON v.id = p.vendor_id
+      ${includeArchived ? '' : 'WHERE p.archived_at IS NULL'}
+      ORDER BY p.category, lower(p.name)`).all();
+  }
+
+  // ---------- movements ----------
+  function recordMovement({ productId, qty, type, refType = null, refId = null, note = null, user = null, ts = now() }) {
+    if (!MOVEMENT_TYPES.includes(type)) throw new Error(`Unknown movement type "${type}".`);
+    if (!Number.isFinite(qty)) throw new Error('Quantity must be a number.');
+    return db.prepare(`INSERT INTO movements (product_id, qty, type, ref_type, ref_id, note, user, ts)
+      VALUES (?,?,?,?,?,?,?,?)`).run(productId, round(qty), type, refType, refId, note, user, ts).lastInsertRowid;
+  }
+
+  const stockOf = (productId) =>
+    round(db.prepare('SELECT COALESCE(SUM(qty),0) AS s FROM movements WHERE product_id = ?').get(productId).s);
+
+  // ---------- invoices ----------
+  // lines: [{ productId, units, unitCostCents? }]  (units = bottles/cans/kegs received)
+  function receiveInvoice({ vendorName, invoiceNumber = null, invoiceDate = null, totalCents = null, imagePath = null, lines, user = null }) {
+    if (!lines || !lines.length) throw new Error('An invoice needs at least one line.');
+    const tx = db.transaction(() => {
+      let invoiceId;
+      try {
+        invoiceId = db.prepare(`INSERT INTO invoices
+          (vendor_id, vendor_name, invoice_number, invoice_date, total_cents, image_path, created_by, created_at)
+          VALUES ((SELECT id FROM vendors WHERE name = ?), ?, ?, ?, ?, ?, ?, ?)`)
+          .run(vendorName, vendorName, invoiceNumber, invoiceDate, totalCents, imagePath, user, now()).lastInsertRowid;
+      } catch (err) {
+        if (/UNIQUE/.test(err.message)) throw new Error(`Invoice ${invoiceNumber} from ${vendorName} was already entered.`);
+        throw err;
+      }
+      const summary = [];
+      for (const line of lines) {
+        const product = getProduct(line.productId);
+        if (!product) throw new Error(`Unknown product ${line.productId}.`);
+        const units = Number(line.units);
+        if (!(units > 0)) throw new Error(`${product.name}: quantity must be greater than zero.`);
+        recordMovement({
+          productId: product.id, qty: units * product.servings_per_unit, type: 'receipt',
+          refType: 'invoice', refId: invoiceId, user,
+          note: `${units} ${product.unit_label}${units === 1 ? '' : 's'}`,
+        });
+        if (line.unitCostCents != null) {
+          db.prepare('UPDATE products SET cost_cents_per_unit = ? WHERE id = ?').run(line.unitCostCents, product.id);
+        }
+        summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id) });
+      }
+      return { invoiceId, summary };
+    });
+    return tx();
+  }
+
+  // ---------- aliases (learn a vendor's abbreviations) ----------
+  function rememberAlias({ productId, vendorName = null, alias }) {
+    const a = String(alias || '').trim().toLowerCase();
+    if (!a) return;
+    const vendor = vendorName ? db.prepare('SELECT id FROM vendors WHERE name = ?').get(vendorName) : null;
+    db.prepare('INSERT OR REPLACE INTO product_aliases (product_id, vendor_id, alias) VALUES (?,?,?)')
+      .run(productId, vendor ? vendor.id : null, a);
+  }
+
+  function findByAlias(vendorName, alias) {
+    const a = String(alias || '').trim().toLowerCase();
+    if (!a) return null;
+    const row = db.prepare(`SELECT p.* FROM product_aliases pa JOIN products p ON p.id = pa.product_id
+      WHERE pa.alias = ? AND p.archived_at IS NULL
+        AND (pa.vendor_id IS NULL OR pa.vendor_id = (SELECT id FROM vendors WHERE name = ?))
+      LIMIT 1`).get(a, vendorName || '');
+    return row || null;
+  }
+
+  // ---------- counts (opening balance and audits) ----------
+  function startCount({ kind, user = null, blind = true }) {
+    if (!['opening', 'audit'].includes(kind)) throw new Error('Count kind must be opening or audit.');
+    const open = db.prepare("SELECT id FROM counts WHERE status = 'open'").get();
+    if (open) throw new Error('A count is already in progress. Finish or cancel it first.');
+    return db.prepare('INSERT INTO counts (kind, blind, started_by, started_at) VALUES (?,?,?,?)')
+      .run(kind, blind ? 1 : 0, user, now()).lastInsertRowid;
+  }
+
+  // counted: whole + partial units, e.g. 3.4 bottles. Stored as servings.
+  function saveCountLine(countId, productId, countedUnits) {
+    const count = db.prepare('SELECT * FROM counts WHERE id = ?').get(countId);
+    if (!count || count.status !== 'open') throw new Error('That count is not open.');
+    const product = getProduct(productId);
+    if (!product) throw new Error('Unknown product.');
+    const units = Number(countedUnits);
+    if (!(units >= 0)) throw new Error('A count cannot be negative.');
+    db.prepare(`INSERT INTO count_lines (count_id, product_id, counted_servings) VALUES (?,?,?)
+      ON CONFLICT(count_id, product_id) DO UPDATE SET counted_servings = excluded.counted_servings`)
+      .run(countId, productId, round(units * product.servings_per_unit));
+  }
+
+  function getCount(countId) {
+    const count = db.prepare('SELECT * FROM counts WHERE id = ?').get(countId);
+    if (!count) return null;
+    const lines = db.prepare(`SELECT cl.*, p.name, p.unit_label, p.servings_per_unit, p.cost_cents_per_unit
+      FROM count_lines cl JOIN products p ON p.id = cl.product_id WHERE cl.count_id = ? ORDER BY lower(p.name)`).all(countId);
+    return { ...count, lines };
+  }
+
+  // What finalizing WOULD do, without writing anything: the variance report.
+  function previewCount(countId) {
+    const count = getCount(countId);
+    if (!count) throw new Error('Unknown count.');
+    const counted = new Map(count.lines.map((l) => [l.product_id, l]));
+    const rows = [];
+    for (const p of listProducts()) {
+      const line = counted.get(p.id);
+      if (!line) continue; // an audit only adjusts what was counted
+      const expected = count.kind === 'opening' ? 0 : round(p.stock_servings);
+      const variance = round(line.counted_servings - expected);
+      const unitCost = p.cost_cents_per_unit != null ? p.cost_cents_per_unit / p.servings_per_unit : null;
+      rows.push({
+        productId: p.id, name: p.name, unitLabel: p.unit_label, servingsPerUnit: p.servings_per_unit,
+        expectedServings: expected, countedServings: line.counted_servings, varianceServings: variance,
+        varianceCents: unitCost != null ? Math.round(variance * unitCost) : null,
+      });
+    }
+    const uncounted = listProducts().filter((p) => !counted.has(p.id)).map((p) => p.name);
+    return { count, rows, uncounted, totalVarianceCents: rows.reduce((s, r) => s + (r.varianceCents || 0), 0) };
+  }
+
+  // Writes the adjustments. Opening counts set the starting balance; audits write
+  // only the difference, and only for products that were actually counted.
+  function finalizeCount(countId, { user = null } = {}) {
+    const tx = db.transaction(() => {
+      const preview = previewCount(countId);
+      if (preview.count.status !== 'open') throw new Error('That count is already closed.');
+      if (!preview.rows.length) throw new Error('Nothing was counted.');
+      const type = preview.count.kind === 'opening' ? 'opening' : 'audit_adj';
+      for (const r of preview.rows) {
+        db.prepare('UPDATE count_lines SET expected_servings = ? WHERE count_id = ? AND product_id = ?')
+          .run(r.expectedServings, countId, r.productId);
+        if (r.varianceServings !== 0) {
+          recordMovement({ productId: r.productId, qty: r.varianceServings, type, refType: 'count', refId: countId, user });
+        }
+      }
+      db.prepare("UPDATE counts SET status = 'finalized', finalized_by = ?, finalized_at = ? WHERE id = ?")
+        .run(user, now(), countId);
+      return preview;
+    });
+    return tx();
+  }
+
+  const cancelCount = (countId) =>
+    db.prepare("UPDATE counts SET status = 'cancelled' WHERE id = ? AND status = 'open'").run(countId);
+  const openCount = () => db.prepare("SELECT * FROM counts WHERE status = 'open'").get() || null;
+  const hasOpeningBalance = () =>
+    !!db.prepare("SELECT 1 FROM counts WHERE kind = 'opening' AND status = 'finalized'").get();
+  const listCounts = () => db.prepare('SELECT * FROM counts ORDER BY id DESC LIMIT 50').all();
+
+  // ---------- catalog import ----------
+  // Rows from a CSV the owner exports/edits: name, category, unit, servings_per_unit,
+  // units_per_case, cost, par, toast_item, servings_per_sale. Skips names that already exist.
+  function importProducts(rows) {
+    const added = []; const skipped = [];
+    const tx = db.transaction(() => {
+      for (const r of rows) {
+        try {
+          const id = addProduct({
+            name: r.name, category: r.category, unitLabel: r.unitLabel,
+            servingsPerUnit: r.servingsPerUnit, unitsPerCase: r.unitsPerCase,
+            costCentsPerUnit: r.costCentsPerUnit, parServings: r.parServings,
+            toastItemName: r.toastItemName, servingsPerSale: r.servingsPerSale,
+          });
+          added.push({ id, name: r.name });
+        } catch (err) {
+          skipped.push({ name: r.name, reason: err.message });
+        }
+      }
+    });
+    tx();
+    return { added, skipped };
+  }
+
+  return {
+    db, close: () => db.close(),
+    upsertVendor, listVendors,
+    addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
+    recordMovement, stockOf,
+    receiveInvoice, rememberAlias, findByAlias,
+    startCount, saveCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
+  };
+}
+
+module.exports = { open, MOVEMENT_TYPES, CATEGORIES };
