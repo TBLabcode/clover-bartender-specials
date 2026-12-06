@@ -13,6 +13,8 @@ const INVOICE_DIR = path.join(DATA_DIR, 'invoices');
 
 const CATEGORY_LABELS = { liquor: 'Liquor', beer: 'Beer (cans & bottles)', draft: 'Draft (kegs)', wine: 'Wine', cider: 'Cider', mixer: 'Mixers', other: 'Other' };
 // Imperial pints (19.2 oz): half barrel 1984 oz -> 103, sixtel 661 oz -> 34, quarter 992 oz -> 51
+// A regular liquor pour is 1.5 oz; a double is 2.5 oz (so 2.5/1.5 servings, not two).
+const DOUBLE_SERVINGS = 2.5 / 1.5;
 const KEG_PINTS = { 'half barrel': 103, 'quarter barrel': 51, sixtel: 34, other: 103 };
 
 const BEER_RX = /\b(pbr|pabst|michelob|ultra|miller|lite|high life|mgd|bud|budweiser|busch|coors|banquet|corona|modelo|pacifico|dos equis|heineken|stella|guinness|yuengling|natural|natty|blue moon|sam adams|yuengling|white claw|truly|seltzer|cider|ipa|lager|ale|stout|pilsner|beer|hard)\b/i;
@@ -63,7 +65,7 @@ function guessProduct(name, hint = '', sizeMl = null, kegSize = null) {
   const oz = (n.match(/(\d+(?:\.\d+)?)\s*oz/i) || [])[1];
   if (kegSize || h.includes('draft') || /\bkeg\b/i.test(n)) {
     const pints = KEG_PINTS[kegSize || 'half barrel'] || 103;
-    return { category: 'draft', unitLabel: 'keg', servingsPerUnit: pints, servingsPerSale: oz ? Number(oz) / 16 : 1 };
+    return { category: 'draft', unitLabel: 'keg', servingsPerUnit: pints, servingsPerSale: oz ? Number(oz) / 19.2 : 1 };
   }
   if (h.includes('wine')) return { category: 'wine', unitLabel: 'bottle', servingsPerUnit: 5, servingsPerSale: 1 };
   if (h.includes('bottled beer') || BEER_RX.test(n)) {
@@ -257,7 +259,7 @@ ${actorNavHtml(req.actor)}
     const posByName = new Map(ledger.listPosItems().map((m) => [m.toast_item_name.toLowerCase(), m]));
     for (const d of doubleLinks) {
       const target = productByName.get(d.base.toLowerCase()) || (posByName.get(d.base.toLowerCase()) && { id: posByName.get(d.base.toLowerCase()).product_id });
-      if (target) { ledger.mapPosItem(d.name, target.id, 2); doubles++; }
+      if (target) { ledger.mapPosItem(d.name, target.id, DOUBLE_SERVINGS); doubles++; }
     }
     return { added: result.added.length, failed: result.skipped.length, doubles, skippedLow, skippedKnown };
   }
@@ -269,7 +271,7 @@ ${actorNavHtml(req.actor)}
     const minQty = Number(req.body.minQty) || 0;
     const r = importToastItems(items, minQty);
     bounce(res, '/stock/products', 'ok',
-      `Imported ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles (DBL) to their single` : ''}. Skipped ${r.skippedLow} that sold under ${minQty} and ${r.skippedKnown} already here` +
+      `Imported ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles (DBL, 2.5 oz) to their single` : ''}. Skipped ${r.skippedLow} that sold under ${minQty} and ${r.skippedKnown} already here` +
       `${r.failed ? `, ${r.failed} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
   });
 
@@ -965,7 +967,7 @@ ${actorNavHtml(req.actor)}
       <form method="POST" action="/stock/golive/sync" enctype="multipart/form-data"><div class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /> <button type="submit">Compare</button></div></form>
       <h3>2 · Check the setup</h3>${checks}
       <details><summary>Unit sizes in use</summary><table class="stock"><tr><th>Type</th><th>Unit</th><th class="num">Servings</th><th class="num">Products</th></tr>${sizeRows}</table>
-        <p class="muted">Liquor: 17 per 750 ml, 22 per liter, 39 per 1.75 L (1.5 oz pours). Wine: 5 per bottle. Cans and bottles: 1.</p></details>
+        <p class="muted">Liquor: 17 per 750 ml, 22 per liter, 39 per 1.75 L (1.5 oz pours; a DBL takes 2.5 oz). Draft: 19.2 oz imperial pints. Wine: 5 per bottle. Cans and bottles: 1.</p></details>
       <h3>3 · Starting count</h3>
       <p class="subtitle">${counted ? 'The starting count is done.' : 'Count everything on the shelves, in the cooler and in the back. Counts are blind, so nobody sees the expected number. Finishing it sets the starting stock.'}</p>
       ${counted ? '' : '<form method="GET" action="/stock/count"><button type="submit">Open the count screen</button></form>'}
