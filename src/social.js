@@ -48,9 +48,11 @@ async function postToInstagram(imageUrl, caption) {
     params: { image_url: imageUrl, caption, access_token: accessToken },
   });
 
-  const publish = await axios.post(`${GRAPH_API_BASE}/${igUserId}/media_publish`, null, {
-    params: { creation_id: container.data.id, access_token: accessToken },
-  });
+  // Instagram downloads and processes the photo after this call returns.
+  // Publishing before it finishes fails with "Media ID is not available", so
+  // wait for it first (this was Duck & Dive's failure on its small server).
+  await waitForInstagramContainer(container.data.id, accessToken);
+  const publish = await publishInstagramContainer(igUserId, container.data.id, accessToken);
 
   console.log(`[social] Instagram published: media_id=${publish.data.id}`);
   return publish.data.id;
@@ -59,9 +61,9 @@ async function postToInstagram(imageUrl, caption) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Instagram builds a carousel container asynchronously; publishing before it
-// reads FINISHED fails. Poll briefly (up to ~30s).
+// reads FINISHED fails. Poll briefly (up to ~50s).
 async function waitForInstagramContainer(containerId, accessToken) {
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 25; i++) {
     const { data } = await axios.get(`${GRAPH_API_BASE}/${containerId}`, {
       params: { fields: 'status_code', access_token: accessToken },
     });
@@ -72,6 +74,25 @@ async function waitForInstagramContainer(containerId, accessToken) {
     await sleep(2000);
   }
   throw new Error('Instagram took too long to process the photos');
+}
+
+// Publishes a ready container. Instagram can still answer "Media ID is not
+// available" (error code 9007) a moment after reporting FINISHED, so a few
+// short retries cover that gap.
+async function publishInstagramContainer(igUserId, creationId, accessToken) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await axios.post(`${GRAPH_API_BASE}/${igUserId}/media_publish`, null, {
+        params: { creation_id: creationId, access_token: accessToken },
+      });
+    } catch (err) {
+      const e = err.response?.data?.error;
+      const notReady = e && (e.code === 9007 || e.error_subcode === 2207027 || /not available/i.test(e.message || ''));
+      console.log(`[social] Instagram publish attempt ${attempt} failed: code=${e?.code} subcode=${e?.error_subcode} ${e?.message || err.message}`);
+      if (!notReady || attempt >= 5) throw err;
+      await sleep(3000);
+    }
+  }
 }
 
 // Several photos = an Instagram carousel (2-10 images).
@@ -92,9 +113,7 @@ async function postToInstagramCarousel(imageUrls, caption) {
   });
   await waitForInstagramContainer(carousel.data.id, accessToken);
 
-  const publish = await axios.post(`${GRAPH_API_BASE}/${igUserId}/media_publish`, null, {
-    params: { creation_id: carousel.data.id, access_token: accessToken },
-  });
+  const publish = await publishInstagramContainer(igUserId, carousel.data.id, accessToken);
 
   console.log(`[social] Instagram published ${childIds.length}-photo carousel: media_id=${publish.data.id}`);
   return publish.data.id;
