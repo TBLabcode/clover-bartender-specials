@@ -648,6 +648,8 @@ ${actorNavHtml(req.actor)}
     for (const p of ledger.listProducts()) (byCat[p.category] = byCat[p.category] || []).push(p);
     const sections = Object.keys(CATEGORY_LABELS).filter((c) => byCat[c]).map((c) => `
       <details ${byCat[c].some((p) => p.vendor_id === v.id) ? 'open' : ''}><summary><strong>${CATEGORY_LABELS[c]}</strong> <span class="muted">(${byCat[c].length})</span></summary>
+      <p style="margin:4px 0"><button type="button" class="secondary-btn" onclick="this.closest('details').querySelectorAll('input[type=checkbox]').forEach(function(b){b.checked=true})">Tick all</button>
+        <button type="button" class="secondary-btn" onclick="this.closest('details').querySelectorAll('input[type=checkbox]').forEach(function(b){b.checked=false})">Clear</button></p>
       ${byCat[c].map((p) => `<label style="display:block;padding:3px 0"><input type="checkbox" name="pid" value="${p.id}" ${p.vendor_id === v.id ? 'checked' : ''} />
         ${esc(p.name)}${p.vendor_id && p.vendor_id !== v.id ? ` <span class="muted">· now ${esc(vendorNames.get(p.vendor_id) || '')}</span>` : ''}</label>`).join('')}</details>`).join('');
     page(req, res, `Products from ${v.name}`, `
