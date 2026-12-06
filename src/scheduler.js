@@ -155,6 +155,30 @@ function summarizeOrders(orders) {
   return { grossSales, totalDiscounts };
 }
 
+// Face value (cents) of every gift card sold in a set of orders — the
+// isRevenue:false line items named "Gift card". One line item = one card.
+function giftCardSales(orders) {
+  const cards = [];
+  for (const order of orders) {
+    const lines = (order.lineItems && order.lineItems.elements) || [];
+    for (const li of lines) {
+      if (li.isRevenue === false && /gift\s*card/i.test(li.name || '')) cards.push(li.price || 0);
+    }
+  }
+  return cards;
+}
+
+// "Gift cards sold: 3 (2 x $50.00, 1 x $25.00)", or null when none were sold.
+function giftCardLine(cards) {
+  if (!cards.length) return null;
+  const counts = new Map();
+  for (const cents of cards) counts.set(cents, (counts.get(cents) || 0) + 1);
+  const parts = [...counts.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([cents, n]) => (n === 1 ? formatMoney(cents) : `${n} x ${formatMoney(cents)}`));
+  return `Gift cards sold: ${cards.length} (${parts.join(', ')})`;
+}
+
 async function sendDailyReport() {
   const [startMs, endMs] = getReportRange();
   const orders = await clover.getOrdersBetween(startMs, endMs);
@@ -163,6 +187,7 @@ async function sendDailyReport() {
   const { grossSales, totalDiscounts } = summarizeOrders(orders);
 
   const netSales = grossSales - totalDiscounts;
+  const giftLine = giftCardLine(giftCardSales(orders));
   const dateLabel = reportRangeLabel(startMs, endMs);
 
   // Tips/cash come from payment data and payouts from cash-drawer events,
@@ -194,7 +219,8 @@ async function sendDailyReport() {
     `${cardTipsLine}\n` +
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
-    payoutsLine
+    payoutsLine +
+    (giftLine ? `\n${giftLine}` : '')
   );
 }
 
@@ -223,4 +249,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine };
