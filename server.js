@@ -2230,6 +2230,47 @@ app.post('/sms/incoming', verifyTwilioRequest, async (req, res) => {
   res.send('<Response></Response>');
 });
 
+// Makes a claimed coverage request final: records who's covering this one
+// specific date (without touching the recurring weekly schedule — the
+// regular person is still on the roster for every other future occurrence
+// of this weekday), removes the request, and texts everyone involved.
+// autoApproved = the claim itself settled it (no owner step); owners then
+// get a heads-up instead of an approval request.
+async function finalizeCoverage(request, { autoApproved }) {
+  if (request.date) {
+    for (const slot of slotsCoveredBy(request.shiftType)) {
+      db.setScheduleOverride(request.date, slot, request.claimedByBartenderId);
+    }
+  }
+  db.removeCoverageRequest(request.id);
+
+  const label = `${request.dateLabel} (${SHIFT_LABELS[request.shiftType]})`;
+  const settledMessage = autoApproved
+    ? `${label} is now covered by ${request.claimedByName}.`
+    : `${label} is now covered by ${request.claimedByName}, approved by an owner.`;
+
+  // The swap is already saved, so a text that fails to send must not make
+  // the whole claim look like it failed.
+  const attempt = (promise) => Promise.resolve(promise).catch((err) =>
+    console.error('Coverage notification failed:', err.message));
+
+  if (autoApproved) {
+    await attempt(sms.notifyOwnersShift(
+      `${request.claimedByName} is covering ${request.bartenderName}'s ${label} shift. It's on the schedule, no approval needed.`
+    ));
+  }
+  await attempt(sms.notifyBartendersShift(settledMessage, [request.bartenderId, request.claimedByBartenderId]));
+  if (request.bartenderPhone) await attempt(sms.sendShiftText(request.bartenderPhone, settledMessage));
+  // When auto-approved, the claimer's confirmation is the reply to their own
+  // YES text (sent by the webhook), so only the owner-approval path texts them.
+  if (!autoApproved && request.claimedByPhone) {
+    await attempt(sms.sendShiftText(
+      request.claimedByPhone,
+      `You're confirmed for ${label} — approved by an owner.`
+    ));
+  }
+}
+
 // --- POST /sms/shift-incoming — Twilio webhook for the shift-coverage number.
 // A bartender's "YES [code]" claims an open shift; an owner's "YES [code]"
 // approves a claimed one. Which behavior applies is decided purely by whose
@@ -2265,18 +2306,15 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       return res.send('<Response><Message>That\'s your own shift — you can\'t claim it yourself.</Message></Response>');
     }
 
-    db.updateCoverageRequest(request.id, {
-      status: 'claimed',
-      claimedByBartenderId: bartender.id,
-      claimedByName: bartender.name,
-      claimedByPhone: bartender.phone,
-    });
-
-    await sms.notifyOwnersShift(
-      `${bartender.name} wants to take ${request.bartenderName}'s ${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) shift. Reply YES ${request.id} to approve.`
+    // Auto-approved: the moment someone claims it, the swap is final. The
+    // schedule shows who's covering, both bartenders get a confirmation,
+    // and the owners get an FYI text instead of an approval request.
+    await finalizeCoverage(
+      { ...request, claimedByBartenderId: bartender.id, claimedByName: bartender.name, claimedByPhone: bartender.phone },
+      { autoApproved: true }
     );
 
-    return res.send('<Response><Message>Got it — waiting on an owner to approve.</Message></Response>');
+    return res.send('<Response><Message>Got it — you\'re confirmed for that shift. It\'s on the schedule.</Message></Response>');
   }
 
   if (owner) {
@@ -2289,25 +2327,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       return res.send('<Response><Message>No matching claimed shift found. Include the code, e.g. YES 3.</Message></Response>');
     }
 
-    // Record who's actually covering this one specific date, without
-    // touching the recurring weekly schedule — the regular person is still
-    // on the roster for every other future occurrence of this weekday.
-    if (request.date) {
-      for (const slot of slotsCoveredBy(request.shiftType)) {
-        db.setScheduleOverride(request.date, slot, request.claimedByBartenderId);
-      }
-    }
-    db.removeCoverageRequest(request.id);
-
-    const settledMessage = `${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) is now covered by ${request.claimedByName}, approved by an owner.`;
-    await sms.notifyBartendersShift(settledMessage, [request.bartenderId, request.claimedByBartenderId]);
-    if (request.bartenderPhone) await sms.sendShiftText(request.bartenderPhone, settledMessage);
-    if (request.claimedByPhone) {
-      await sms.sendShiftText(
-        request.claimedByPhone,
-        `You're confirmed for ${request.dateLabel} (${SHIFT_LABELS[request.shiftType]}) — approved by an owner.`
-      );
-    }
+    await finalizeCoverage(request, { autoApproved: false });
 
     return res.send('<Response></Response>');
   }
