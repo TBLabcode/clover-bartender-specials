@@ -168,15 +168,15 @@ function giftCardSales(orders) {
   return cards;
 }
 
-// "Gift cards sold: 3 (2 x $50.00, 1 x $25.00)", or null when none were sold.
+// "Gift cards: 3 sold (2 x $50.00, $25.00)", or "Gift cards: None sold".
 function giftCardLine(cards) {
-  if (!cards.length) return null;
+  if (!cards.length) return 'Gift cards: None sold';
   const counts = new Map();
   for (const cents of cards) counts.set(cents, (counts.get(cents) || 0) + 1);
   const parts = [...counts.entries()]
     .sort((a, b) => b[0] - a[0])
     .map(([cents, n]) => (n === 1 ? formatMoney(cents) : `${n} x ${formatMoney(cents)}`));
-  return `Gift cards sold: ${cards.length} (${parts.join(', ')})`;
+  return `Gift cards: ${cards.length} sold (${parts.join(', ')})`;
 }
 
 async function sendDailyReport() {
@@ -220,7 +220,7 @@ async function sendDailyReport() {
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
     payoutsLine +
-    (giftLine ? `\n${giftLine}` : '')
+    `\n${giftLine}`
   );
 }
 
