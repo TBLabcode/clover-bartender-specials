@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const { makeOrders } = require('./orders');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const INVOICE_DIR = path.join(DATA_DIR, 'invoices');
@@ -97,6 +98,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 
 function mount(app, deps) {
   const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage } = deps;
+  const orders = makeOrders(ledger);
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
   const can = (req, key) => req.actor.isOwner || !!(req.actor.permissions && req.actor.permissions[key]);
@@ -122,7 +124,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -171,6 +173,9 @@ ${actorNavHtml(req.actor)}
         <label>Units per case <input name="unitsPerCase" type="number" min="1" value="${p.units_per_case ?? ''}" class="qty" /></label>
       </div>
       <div class="row-form">
+        <label>Vendor <select name="vendorId"><option value="">(none)</option>${ledger.listVendors().map((v) => `<option value="${v.id}" ${p.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select></label>
+      </div>
+      <div class="row-form">
         <label>Cost per unit $ <input name="cost" type="number" step="0.01" min="0" value="${p.cost_cents_per_unit != null ? (p.cost_cents_per_unit / 100).toFixed(2) : ''}" class="qty" /></label>
         <label>Weekly par (units) <input name="par" type="number" step="0.1" min="0" value="${p.par_servings != null ? r1(p.par_servings / p.servings_per_unit) : ''}" class="qty" /></label>
       </div>
@@ -184,6 +189,7 @@ ${actorNavHtml(req.actor)}
       servingsPerUnit: spu, unitsPerCase: b.unitsPerCase ? parseInt(b.unitsPerCase, 10) : null,
       costCentsPerUnit: b.cost !== '' && b.cost != null ? Math.round(parseFloat(b.cost) * 100) : null,
       parServings: b.par !== '' && b.par != null ? Number(b.par) * spu : null,
+      vendorId: b.vendorId ? Number(b.vendorId) : null,
     };
   }
 
@@ -277,7 +283,7 @@ ${actorNavHtml(req.actor)}
     try {
       const f = readProductFields(req.body);
       if (!(f.servingsPerUnit > 0)) throw new Error('Servings per unit must be greater than zero.');
-      ledger.updateProduct(id, { name: f.name, category: f.category, unitLabel: f.unitLabel, servingsPerUnit: f.servingsPerUnit, unitsPerCase: f.unitsPerCase, costCentsPerUnit: f.costCentsPerUnit, parServings: f.parServings });
+      ledger.updateProduct(id, { name: f.name, category: f.category, unitLabel: f.unitLabel, servingsPerUnit: f.servingsPerUnit, unitsPerCase: f.unitsPerCase, costCentsPerUnit: f.costCentsPerUnit, parServings: f.parServings, vendorId: f.vendorId });
       bounce(res, `/stock/products/${id}`, 'ok', 'Saved.');
     } catch (err) { bounce(res, `/stock/products/${id}`, 'error', /UNIQUE/.test(err.message) ? 'Another product already has that name.' : err.message); }
   });
@@ -513,6 +519,153 @@ ${actorNavHtml(req.actor)}
     try { const n = ledger.undoSalesImport(Number(req.params.id), { user: req.actor.name }); bounce(res, '/stock/sales', 'ok', `Undone. Put back ${n} stock adjustments.`); }
     catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
   });
+
+  // ----- Vendors -----
+  const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  const METHODS = { email: 'Email the rep', portal: 'Online portal (DSDLink etc.)', phone: 'Phone / text' };
+  const vendorForm = (v = {}, action = '/stock/vendors/save') => `
+    <form method="POST" action="${action}">
+      ${v.id ? `<input type="hidden" name="id" value="${v.id}" />` : ''}
+      <div class="row-form"><input name="name" placeholder="Vendor name" value="${esc(v.name || '')}" required style="flex:1;min-width:200px" />
+        <select name="orderMethod">${Object.entries(METHODS).map(([k, l]) => `<option value="${k}" ${v.order_method === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="row-form">
+        <label>Order day <select name="orderDay"><option value="">(any)</option>${DAYS.map((d) => `<option value="${d}" ${v.order_day === d ? 'selected' : ''}>${d[0].toUpperCase() + d.slice(1)}</option>`).join('')}</select></label>
+        <label>Delivery takes <input name="leadDays" type="number" min="0" max="14" value="${v.lead_days ?? 2}" class="qty" style="width:60px" /> days</label>
+        <label>Order minimum $ <input name="minimum" type="number" step="1" min="0" value="${v.minimum_cents ? v.minimum_cents / 100 : ''}" class="qty" /></label>
+      </div>
+      <div class="row-form"><input name="notes" placeholder="Notes (rep name, email, cut-off time)" value="${esc(v.notes || '')}" style="flex:1;min-width:200px" /></div>
+      <button type="submit">${v.id ? 'Save' : 'Add vendor'}</button>
+    </form>`;
+  const readVendor = (b) => ({
+    name: String(b.name || '').trim(), orderMethod: METHODS[b.orderMethod] ? b.orderMethod : 'email',
+    orderDay: DAYS.includes(b.orderDay) ? b.orderDay : null, leadDays: Math.max(0, Math.min(14, parseInt(b.leadDays, 10) || 0)),
+    minimumCents: b.minimum ? Math.round(parseFloat(b.minimum) * 100) : 0, notes: String(b.notes || '').trim() || null,
+  });
+
+  app.get('/stock/vendors', inv, (req, res) => {
+    const products = ledger.listProducts();
+    const rows = ledger.listVendors().map((v) => {
+      const n = products.filter((p) => p.vendor_id === v.id).length;
+      return `<details><summary><strong>${esc(v.name)}</strong> <span class="muted">· ${n} product${n === 1 ? '' : 's'} · ${esc(METHODS[v.order_method] || v.order_method)}${v.order_day ? ` · orders ${esc(v.order_day)}` : ''}</span></summary>
+        ${vendorForm(v)}
+        <p><a href="/stock/vendors/${v.id}/products">Choose which products come from ${esc(v.name)}</a></p></details>`;
+    }).join('');
+    const noVendor = products.filter((p) => !p.vendor_id).length;
+    page(req, res, 'Vendors', `
+      ${banner(req)}
+      <p class="subtitle">Orders go out once a week, one per vendor. Say which products each vendor supplies so the weekly suggestions know where to send them. ${noVendor ? `<strong>${noVendor} products have no vendor yet.</strong>` : ''}</p>
+      ${rows}
+      <details ${rows ? '' : 'open'}><summary><strong>Add a vendor</strong></summary>${vendorForm()}</details>`, { current: 'vendors' });
+  });
+
+  app.post('/stock/vendors/save', inv, (req, res) => {
+    try {
+      const v = readVendor(req.body);
+      if (!v.name) throw new Error('A vendor needs a name.');
+      if (req.body.id) ledger.updateVendor(Number(req.body.id), v);
+      else ledger.upsertVendor(v);
+      bounce(res, '/stock/vendors', 'ok', `Saved ${v.name}.`);
+    } catch (err) { bounce(res, '/stock/vendors', 'error', err.message); }
+  });
+
+  app.get('/stock/vendors/:id/products', inv, (req, res) => {
+    const v = ledger.getVendor(Number(req.params.id));
+    if (!v) return bounce(res, '/stock/vendors', 'error', 'Vendor not found.');
+    const byCat = {};
+    const vendorNames = new Map(ledger.listVendors().map((x) => [x.id, x.name]));
+    for (const p of ledger.listProducts()) (byCat[p.category] = byCat[p.category] || []).push(p);
+    const sections = Object.keys(CATEGORY_LABELS).filter((c) => byCat[c]).map((c) => `
+      <details ${byCat[c].some((p) => p.vendor_id === v.id) ? 'open' : ''}><summary><strong>${CATEGORY_LABELS[c]}</strong> <span class="muted">(${byCat[c].length})</span></summary>
+      ${byCat[c].map((p) => `<label style="display:block;padding:3px 0"><input type="checkbox" name="pid" value="${p.id}" ${p.vendor_id === v.id ? 'checked' : ''} />
+        ${esc(p.name)}${p.vendor_id && p.vendor_id !== v.id ? ` <span class="muted">· now ${esc(vendorNames.get(p.vendor_id) || '')}</span>` : ''}</label>`).join('')}</details>`).join('');
+    page(req, res, `Products from ${v.name}`, `
+      ${banner(req)}
+      <p class="subtitle">Tick everything ${esc(v.name)} supplies. Ticking a product that another vendor has moves it here.</p>
+      <form method="POST" action="/stock/vendors/${v.id}/products">${sections}<p><button type="submit">Save</button></p></form>`, { current: 'vendors' });
+  });
+
+  app.post('/stock/vendors/:id/products', inv, (req, res) => {
+    const id = Number(req.params.id);
+    // Only touch products this form listed: ticked ones move here, unticked ones that were here go to no vendor.
+    const ticked = [].concat(req.body.pid || []).map(Number);
+    ledger.setVendorProducts(id, ticked);
+    bounce(res, '/stock/vendors', 'ok', `${ticked.length} product${ticked.length === 1 ? '' : 's'} now come from ${ledger.getVendor(id).name}.`);
+  });
+
+  // ----- Weekly orders -----
+  const qtyText = (l) => (l.cases ? `${l.cases} case${l.cases === 1 ? '' : 's'} <span class="muted">(${l.units})</span>` : `${l.units} ${esc(l.unitLabel)}${l.units === 1 ? '' : 's'}`);
+
+  app.get('/stock/orders', inv, (req, res) => {
+    const sug = orders.suggest();
+    const vendorBlocks = sug.vendors.map((v) => {
+      const rows = v.lines.map((l) => `<tr>
+        <td>${esc(l.name)}<div class="muted" style="font-size:12px">${r1(l.stockUnits)} on hand${l.onOrderUnits ? ` + ${r1(l.onOrderUnits)} ordered` : ''} · target ${r1(l.targetUnits)}${l.basis === 'par' ? ' (par)' : ''}${l.weeklyUsageUnits ? ` · sells ${r1(l.weeklyUsageUnits)}/wk` : ''}</div></td>
+        <td class="num"><input class="qty" style="width:84px" type="number" min="0" step="1" name="units" value="${l.units}" />
+          <input type="hidden" name="pid" value="${l.productId}" /><div class="muted" style="font-size:12px">${l.cases ? `${l.cases} cs` : esc(l.unitLabel)}</div></td>
+        <td class="num hide-sm">${money(l.lineCents)}</td></tr>`).join('');
+      return `<form method="POST" action="/stock/orders/create" style="margin:18px 0">
+        <input type="hidden" name="vendorId" value="${v.vendor.id}" />
+        <h3 style="margin-bottom:2px">${esc(v.vendor.name)}</h3>
+        <p class="subtitle" style="margin-top:0">${v.lines.length} item${v.lines.length === 1 ? '' : 's'} · about ${money(v.totalCents)}${v.unknownCost ? ` (+${v.unknownCost} with no cost)` : ''}${v.vendor.order_day ? ` · order ${esc(v.vendor.order_day)}` : ''}</p>
+        ${v.shortOfMinimumCents ? `<div class="error-banner">${money(v.shortOfMinimumCents)} under this vendor's ${money(v.vendor.minimum_cents)} minimum.</div>` : ''}
+        <table class="stock"><tr><th>Product</th><th class="num">Order</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
+        <p><button type="submit">Save as draft order</button></p></form>`;
+    }).join('');
+    const noVendorHtml = sug.noVendor.length ? `<details open><summary><strong>${sug.noVendor.length} items need ordering but have no vendor</strong></summary>
+      <p class="subtitle"><a href="/stock/vendors">Assign them to a vendor</a> and they will join that vendor's order.</p>
+      <table class="stock">${sug.noVendor.map((l) => `<tr><td><a href="/stock/products/${l.productId}">${esc(l.name)}</a></td><td class="num">${qtyText(l)}</td></tr>`).join('')}</table></details>` : '';
+    const recent = orders.listOrders().map((o) => `<tr><td><a href="/stock/orders/${o.id}">#${o.id}</a></td><td>${esc(o.vendor_name)}</td><td class="num hide-sm">${o.line_count} items</td>
+      <td>${esc(o.status)}</td><td class="muted hide-sm">${esc(new Date(o.created_at).toISOString().slice(0, 10))}</td></tr>`).join('');
+    const basis = sug.usingSales ? `Based on ${sug.historyDays} days of sales.`
+      : `Only ${sug.historyDays} day${sug.historyDays === 1 ? '' : 's'} of sales imported, so only products with a weekly par are suggested. <a href="/stock/sales">Import sales</a> to unlock the rest.`;
+    page(req, res, 'Weekly orders', `
+      ${banner(req)}
+      <p class="subtitle">${basis} Suggestions aim to cover a week plus delivery time, counting what is already on order. Change any number, then save a draft.</p>
+      ${vendorBlocks || (sug.noVendor.length ? '' : '<p class="subtitle">Nothing needs ordering right now.</p>')}
+      ${noVendorHtml}
+      ${sug.needsPar && !sug.usingSales ? `<p class="muted">${sug.needsPar} products have no par and no sales history yet.</p>` : ''}
+      <h3>Saved orders</h3>
+      ${recent ? `<table class="stock"><tr><th></th><th>Vendor</th><th class="num hide-sm">Lines</th><th>Status</th><th class="hide-sm">Saved</th></tr>${recent}</table>` : '<p class="subtitle">None yet.</p>'}`,
+    { current: 'orders' });
+  });
+
+  app.post('/stock/orders/create', inv, (req, res) => {
+    try {
+      const pids = [].concat(req.body.pid || []); const units = [].concat(req.body.units || []);
+      const id = orders.createOrder({
+        vendorId: Number(req.body.vendorId), user: req.actor.name,
+        lines: pids.map((pid, i) => ({ productId: Number(pid), units: Number(units[i]) })),
+      });
+      res.redirect(`/stock/orders/${id}`);
+    } catch (err) { bounce(res, '/stock/orders', 'error', err.message); }
+  });
+
+  app.get('/stock/orders/:id', inv, (req, res) => {
+    const o = orders.getOrder(Number(req.params.id));
+    if (!o) return bounce(res, '/stock/orders', 'error', 'Order not found.');
+    const lineQty = (l) => (l.units_per_case && ['beer', 'cider'].includes(l.category) && l.units % l.units_per_case === 0 ? `${l.units / l.units_per_case} cs` : `${l.units} ${esc(l.unit_label)}`);
+    const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}</td><td class="num">${lineQty(l)}</td>
+      <td class="num hide-sm">${l.unit_cost_cents != null ? money(Math.round(l.units * l.unit_cost_cents)) : '—'}</td></tr>`).join('');
+    const btn = (action, label, cls = '', confirmMsg = '') => `<form method="POST" action="/stock/orders/${o.id}/${action}" style="display:inline"${confirmMsg ? ` onsubmit="return confirm('${confirmMsg}')"` : ''}><button type="submit" class="${cls}">${label}</button></form>`;
+    page(req, res, `Order #${o.id} · ${o.vendor_name}`, `
+      ${banner(req)}
+      <p class="subtitle">Status: <strong>${esc(o.status)}</strong> · ${o.lines.length} items · about ${money(o.totalCents)}${o.unknownCost ? ` (+${o.unknownCost} with no cost)` : ''} · saved by ${esc(o.created_by || '')}</p>
+      <table class="stock"><tr><th>Product</th><th class="num">Qty</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
+      <h3>To send</h3>
+      <p class="subtitle">${esc(METHODS[o.order_method] || '')}${o.order_day ? ` · ${esc(o.order_day)}` : ''}. Copy this into the email or portal, then mark it placed so next week's suggestions count it as on its way.</p>
+      <textarea readonly rows="${Math.min(20, o.lines.length + 3)}" style="width:100%" onclick="this.select()">${esc(orders.orderText(o))}</textarea>
+      <p>${o.status === 'draft' ? btn('placed', 'Mark as placed') : ''}${o.status === 'placed' ? btn('received', 'Mark as received', 'secondary-btn') : ''}
+        ${['draft', 'placed'].includes(o.status) ? btn('cancel', 'Cancel order', 'danger', 'Cancel this order?') : ''}</p>
+      <p><a href="/stock/orders">Back to weekly orders</a></p>`, { current: 'orders' });
+  });
+  const orderAction = (name, fn, msg) => app.post(`/stock/orders/:id/${name}`, inv, (req, res) => {
+    const id = Number(req.params.id);
+    try { fn(id, req.actor.name); bounce(res, `/stock/orders/${id}`, 'ok', msg); }
+    catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
+  });
+  orderAction('placed', (id, who) => orders.markPlaced(id, who), 'Marked as placed.');
+  orderAction('received', (id) => orders.markReceived(id), 'Marked as received.');
+  orderAction('cancel', (id) => orders.cancelOrder(id), 'Order cancelled.');
 
   // ----- Counts and audits -----
   app.get('/stock/count', aud, (req, res) => {

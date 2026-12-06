@@ -1,0 +1,159 @@
+// Weekly order suggestions and saved purchase orders, built on the ledger.
+//
+// Rule of thumb: one order per vendor per week. For each product we want enough
+// on the shelf to last until the NEXT delivery, so the target is
+//   weekly par (if the owner set one), otherwise
+//   average daily sales x (7 days + the vendor's delivery lead days) x 1.1
+// and the suggestion is target - (on hand + already on order), in whole units
+// (whole cases for canned/bottled beer that is bought by the case).
+
+const SAFETY = 1.1;
+const MIN_HISTORY_DAYS = 7;       // need a week of sales before trusting usage
+const USAGE_WINDOW_DAYS = 56;     // look at the last eight weeks of imports
+const CASE_CATEGORIES = ['beer', 'cider'];
+
+function makeOrders(ledger) {
+  const db = ledger.db;
+  const now = () => Date.now();
+  const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+  // Servings sold per product over the recent imports, and how many days they cover.
+  function usage(nowMs = now()) {
+    const cutoff = isoDay(nowMs - USAGE_WINDOW_DAYS * 86400000);
+    const imports = db.prepare(`SELECT id, range_start, range_end FROM sales_imports
+      WHERE voided_at IS NULL AND range_end >= ?`).all(cutoff);
+    const days = imports.reduce((n, i) => n + Math.round((Date.parse(i.range_end) - Date.parse(i.range_start)) / 86400000) + 1, 0);
+    const perProduct = new Map();
+    if (imports.length) {
+      const ids = imports.map((i) => i.id).join(',');
+      const rows = db.prepare(`SELECT product_id, -SUM(qty) AS sold FROM movements
+        WHERE ref_type = 'sales_import' AND type = 'sale' AND ref_id IN (${ids}) GROUP BY product_id`).all();
+      for (const r of rows) perProduct.set(r.product_id, Math.max(0, r.sold));
+    }
+    return { days, perProduct };
+  }
+
+  // Servings already ordered and not yet delivered.
+  function onOrder() {
+    const map = new Map();
+    const rows = db.prepare(`SELECT l.product_id, SUM(l.units * p.servings_per_unit) AS servings
+      FROM order_lines l JOIN orders o ON o.id = l.order_id JOIN products p ON p.id = l.product_id
+      WHERE o.status = 'placed' GROUP BY l.product_id`).all();
+    for (const r of rows) map.set(r.product_id, r.servings);
+    return map;
+  }
+
+  function lineFor(p, daily, useUsage, lead, onOrderServings) {
+    const fromUsage = useUsage ? daily * (7 + lead) * SAFETY : 0;
+    const target = p.par_servings != null ? p.par_servings : fromUsage;
+    if (!(target > 0)) return null;
+    const have = Math.max(p.stock_servings, 0) + onOrderServings;
+    const deficit = target - have;
+    if (deficit <= 0) return null;
+    const spu = p.servings_per_unit;
+    let units = Math.round(deficit / spu);
+    // About to run dry before the next delivery: order at least one.
+    if (units === 0 && daily > 0 && have < daily * (lead + 1)) units = 1;
+    if (units <= 0) return null;
+    let cases = null;
+    if (p.units_per_case && CASE_CATEGORIES.includes(p.category)) {
+      cases = Math.ceil(units / p.units_per_case);
+      units = cases * p.units_per_case;
+    }
+    return {
+      productId: p.id, name: p.name, category: p.category, unitLabel: p.unit_label, unitsPerCase: p.units_per_case || null,
+      stockUnits: p.stock_servings / spu, onOrderUnits: onOrderServings / spu, dailyUsageServings: daily,
+      weeklyUsageUnits: (daily * 7) / spu, targetUnits: target / spu, basis: p.par_servings != null ? 'par' : 'sales',
+      units, cases, unitCostCents: p.cost_cents_per_unit,
+      lineCents: p.cost_cents_per_unit != null ? Math.round(units * p.cost_cents_per_unit) : null,
+    };
+  }
+
+  // { historyDays, vendors: [{ vendor, lines, totalCents, unknownCost, shortOfMinimumCents }], noVendor: [lines] }
+  function suggest(nowMs = now()) {
+    const { days, perProduct } = usage(nowMs);
+    const useUsage = days >= MIN_HISTORY_DAYS;
+    const placed = onOrder();
+    const vendors = new Map(ledger.listVendors().map((v) => [v.id, { vendor: v, lines: [], totalCents: 0, unknownCost: 0, shortOfMinimumCents: 0 }]));
+    const noVendor = [];
+    let needsPar = 0;
+    for (const p of ledger.listProducts()) {
+      const v = p.vendor_id ? vendors.get(p.vendor_id) : null;
+      const lead = v ? v.vendor.lead_days : 2;
+      const daily = days > 0 ? (perProduct.get(p.id) || 0) / days : 0;
+      const line = lineFor(p, daily, useUsage, lead, placed.get(p.id) || 0);
+      if (!line) { if (p.par_servings == null && daily === 0) needsPar++; continue; }
+      if (v) {
+        v.lines.push(line);
+        if (line.lineCents == null) v.unknownCost++; else v.totalCents += line.lineCents;
+      } else noVendor.push(line);
+    }
+    const out = [...vendors.values()].filter((v) => v.lines.length);
+    for (const v of out) {
+      v.shortOfMinimumCents = v.vendor.minimum_cents > v.totalCents ? v.vendor.minimum_cents - v.totalCents : 0;
+    }
+    return { historyDays: days, usingSales: useUsage, vendors: out, noVendor, needsPar };
+  }
+
+  // ---------- saved orders ----------
+  function createOrder({ vendorId, lines, user = null, note = null }) {
+    if (!ledger.getVendor(vendorId)) throw new Error('Pick a vendor.');
+    const keep = (lines || []).filter((l) => Number(l.units) > 0);
+    if (!keep.length) throw new Error('An order needs at least one item.');
+    return db.transaction(() => {
+      const id = db.prepare('INSERT INTO orders (vendor_id, note, created_by, created_at) VALUES (?,?,?,?)')
+        .run(vendorId, note, user, now()).lastInsertRowid;
+      for (const l of keep) {
+        const p = ledger.getProduct(Number(l.productId));
+        if (!p) throw new Error('Unknown product in the order.');
+        db.prepare('INSERT INTO order_lines (order_id, product_id, units, unit_cost_cents) VALUES (?,?,?,?)')
+          .run(id, p.id, Number(l.units), p.cost_cents_per_unit);
+      }
+      return id;
+    })();
+  }
+
+  function getOrder(id) {
+    const o = db.prepare(`SELECT o.*, v.name AS vendor_name, v.order_method, v.order_day, v.minimum_cents FROM orders o
+      JOIN vendors v ON v.id = o.vendor_id WHERE o.id = ?`).get(id);
+    if (!o) return null;
+    const lines = db.prepare(`SELECT l.*, p.name, p.unit_label, p.units_per_case, p.category FROM order_lines l
+      JOIN products p ON p.id = l.product_id WHERE l.order_id = ? ORDER BY p.category, lower(p.name)`).all(id);
+    const totalCents = lines.reduce((s, l) => s + (l.unit_cost_cents != null ? Math.round(l.units * l.unit_cost_cents) : 0), 0);
+    return { ...o, lines, totalCents, unknownCost: lines.filter((l) => l.unit_cost_cents == null).length };
+  }
+
+  const listOrders = (limit = 20) => db.prepare(`SELECT o.*, v.name AS vendor_name,
+      (SELECT COUNT(*) FROM order_lines l WHERE l.order_id = o.id) AS line_count
+    FROM orders o JOIN vendors v ON v.id = o.vendor_id ORDER BY o.id DESC LIMIT ?`).all(limit);
+
+  function markPlaced(id, user = null) {
+    const r = db.prepare("UPDATE orders SET status = 'placed', placed_by = ?, placed_at = ? WHERE id = ? AND status = 'draft'").run(user, now(), id);
+    if (!r.changes) throw new Error('Only a draft order can be marked as placed.');
+  }
+  function cancelOrder(id) {
+    const r = db.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ? AND status IN ('draft','placed')").run(id);
+    if (!r.changes) throw new Error('That order cannot be cancelled.');
+  }
+  // Marks an order delivered by hand (no invoice photo).
+  function markReceived(id) {
+    const r = db.prepare("UPDATE orders SET status = 'received', received_at = ? WHERE id = ? AND status = 'placed'").run(now(), id);
+    if (!r.changes) throw new Error('Only a placed order can be marked as received.');
+  }
+
+  // Plain text to paste into an email or read to a rep.
+  function orderText(order) {
+    const qty = (l) => {
+      if (l.units_per_case && CASE_CATEGORIES.includes(l.category) && l.units % l.units_per_case === 0) {
+        const c = l.units / l.units_per_case;
+        return `${c} case${c === 1 ? '' : 's'} (${l.units} ${l.unit_label}s)`;
+      }
+      return `${l.units} ${l.unit_label}${l.units === 1 ? '' : 's'}`;
+    };
+    return [`Order for ${order.vendor_name}`, '', ...order.lines.map((l) => `${qty(l)} - ${l.name}`)].join('\n');
+  }
+
+  return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, SAFETY, MIN_HISTORY_DAYS };
+}
+
+module.exports = { makeOrders };

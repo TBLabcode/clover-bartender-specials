@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS vendors (
   order_method TEXT NOT NULL DEFAULT 'email',   -- email | portal | phone
   order_day TEXT,                                -- the weekly order day, e.g. 'monday'
   minimum_cents INTEGER NOT NULL DEFAULT 0,
-  notes TEXT
+  notes TEXT,
+  lead_days INTEGER NOT NULL DEFAULT 2           -- days from ordering to delivery
 );
 
 CREATE TABLE IF NOT EXISTS products (
@@ -113,6 +114,27 @@ CREATE TABLE IF NOT EXISTS count_lines (
   UNIQUE(count_id, product_id)
 );
 
+-- Weekly purchase orders. draft -> placed (owner sent it) -> received (an invoice from that vendor arrived).
+CREATE TABLE IF NOT EXISTS orders (
+  id INTEGER PRIMARY KEY,
+  vendor_id INTEGER NOT NULL REFERENCES vendors(id),
+  status TEXT NOT NULL DEFAULT 'draft',          -- draft | placed | received | cancelled
+  note TEXT,
+  created_by TEXT,
+  created_at INTEGER NOT NULL,
+  placed_by TEXT,
+  placed_at INTEGER,
+  received_at INTEGER,
+  received_invoice_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS order_lines (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  units REAL NOT NULL,
+  unit_cost_cents INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS sales_imports (
   id INTEGER PRIMARY KEY,
   source TEXT NOT NULL,                          -- csv | api
@@ -148,6 +170,9 @@ function open(dbPath = DEFAULT_PATH) {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('vendors') WHERE name = 'lead_days'").get()) {
+    db.exec('ALTER TABLE vendors ADD COLUMN lead_days INTEGER NOT NULL DEFAULT 2');
+  }
   return makeLedger(db);
 }
 
@@ -156,15 +181,35 @@ function makeLedger(db) {
   const round = (n) => Math.round(n * 1000) / 1000;
 
   // ---------- vendors ----------
-  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null }) {
+  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null, leadDays = 2 }) {
     const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
     if (existing) {
-      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=? WHERE id=?')
-        .run(orderMethod, orderDay, minimumCents, notes, existing.id);
+      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=? WHERE id=?')
+        .run(orderMethod, orderDay, minimumCents, notes, leadDays, existing.id);
       return existing.id;
     }
-    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes) VALUES (?,?,?,?,?)')
-      .run(name, orderMethod, orderDay, minimumCents, notes).lastInsertRowid;
+    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes, lead_days) VALUES (?,?,?,?,?,?)')
+      .run(name, orderMethod, orderDay, minimumCents, notes, leadDays).lastInsertRowid;
+  }
+  const getVendor = (id) => db.prepare('SELECT * FROM vendors WHERE id = ?').get(id) || null;
+  function updateVendor(id, { name, orderMethod, orderDay, minimumCents, notes, leadDays }) {
+    if (!getVendor(id)) throw new Error('Unknown vendor.');
+    if (!String(name || '').trim()) throw new Error('A vendor needs a name.');
+    try {
+      db.prepare('UPDATE vendors SET name=?, order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=? WHERE id=?')
+        .run(String(name).trim(), orderMethod || 'email', orderDay || null, minimumCents || 0, notes || null, leadDays ?? 2, id);
+    } catch (err) {
+      if (/UNIQUE/.test(err.message)) throw new Error(`There is already a vendor named "${name}".`);
+      throw err;
+    }
+  }
+  // Points the given products at a vendor and takes the rest of its products off it.
+  function setVendorProducts(vendorId, productIds) {
+    const ids = new Set(productIds.map(Number));
+    db.transaction(() => {
+      db.prepare('UPDATE products SET vendor_id = NULL WHERE vendor_id = ?').run(vendorId);
+      for (const id of ids) db.prepare('UPDATE products SET vendor_id = ? WHERE id = ?').run(vendorId, id);
+    })();
   }
   function ensureVendor(name) {
     const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
@@ -262,8 +307,13 @@ function makeLedger(db) {
         if (line.unitCostCents != null) {
           db.prepare('UPDATE products SET cost_cents_per_unit = ? WHERE id = ?').run(line.unitCostCents, product.id);
         }
+        db.prepare('UPDATE products SET vendor_id = (SELECT id FROM vendors WHERE name = ?) WHERE id = ? AND vendor_id IS NULL').run(vendorName, product.id);
         summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id), created: !!line.newProduct });
       }
+      // The oldest order we are waiting on from this vendor has now arrived.
+      const waiting = db.prepare(`SELECT id FROM orders WHERE status = 'placed'
+        AND vendor_id = (SELECT id FROM vendors WHERE name = ?) ORDER BY placed_at LIMIT 1`).get(vendorName);
+      if (waiting) db.prepare("UPDATE orders SET status = 'received', received_at = ?, received_invoice_id = ? WHERE id = ?").run(now(), invoiceId, waiting.id);
       return { invoiceId, summary };
     });
     return tx();
@@ -533,7 +583,7 @@ function makeLedger(db) {
 
   return {
     db, close: () => db.close(),
-    upsertVendor, ensureVendor, listVendors,
+    upsertVendor, getVendor, updateVendor, setVendorProducts, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
     mapPosItem, listPosItems, unmapPosItem,
