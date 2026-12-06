@@ -21,6 +21,25 @@ async function postToFacebook(imageUrl, caption) {
   return data.post_id || data.id;
 }
 
+// Several photos = one Facebook post with a photo grid: each photo is first
+// uploaded unpublished, then a single feed post attaches them all.
+async function postToFacebookMulti(imageUrls, caption) {
+  const token = process.env.FB_PAGE_ACCESS_TOKEN;
+  const pageId = process.env.FB_PAGE_ID;
+  const photoIds = [];
+  for (const url of imageUrls) {
+    const { data } = await axios.post(`${GRAPH_API_BASE}/${pageId}/photos`, null, {
+      params: { url, published: false, access_token: token },
+    });
+    photoIds.push(data.id);
+  }
+  const params = { message: caption, access_token: token };
+  photoIds.forEach((id, i) => { params[`attached_media[${i}]`] = JSON.stringify({ media_fbid: id }); });
+  const { data } = await axios.post(`${GRAPH_API_BASE}/${pageId}/feed`, null, { params });
+  console.log(`[social] Facebook accepted ${photoIds.length}-photo post: id=${data.id}`);
+  return data.id;
+}
+
 async function postToInstagram(imageUrl, caption) {
   const igUserId = process.env.IG_BUSINESS_ACCOUNT_ID;
   const accessToken = process.env.FB_PAGE_ACCESS_TOKEN;
@@ -37,11 +56,56 @@ async function postToInstagram(imageUrl, caption) {
   return publish.data.id;
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Instagram builds a carousel container asynchronously; publishing before it
+// reads FINISHED fails. Poll briefly (up to ~30s).
+async function waitForInstagramContainer(containerId, accessToken) {
+  for (let i = 0; i < 15; i++) {
+    const { data } = await axios.get(`${GRAPH_API_BASE}/${containerId}`, {
+      params: { fields: 'status_code', access_token: accessToken },
+    });
+    if (data.status_code === 'FINISHED') return;
+    if (data.status_code === 'ERROR' || data.status_code === 'EXPIRED') {
+      throw new Error(`Instagram could not process the photos (${data.status_code})`);
+    }
+    await sleep(2000);
+  }
+  throw new Error('Instagram took too long to process the photos');
+}
+
+// Several photos = an Instagram carousel (2-10 images).
+async function postToInstagramCarousel(imageUrls, caption) {
+  const igUserId = process.env.IG_BUSINESS_ACCOUNT_ID;
+  const accessToken = process.env.FB_PAGE_ACCESS_TOKEN;
+
+  const childIds = [];
+  for (const url of imageUrls) {
+    const child = await axios.post(`${GRAPH_API_BASE}/${igUserId}/media`, null, {
+      params: { image_url: url, is_carousel_item: true, access_token: accessToken },
+    });
+    childIds.push(child.data.id);
+  }
+
+  const carousel = await axios.post(`${GRAPH_API_BASE}/${igUserId}/media`, null, {
+    params: { media_type: 'CAROUSEL', children: childIds.join(','), caption, access_token: accessToken },
+  });
+  await waitForInstagramContainer(carousel.data.id, accessToken);
+
+  const publish = await axios.post(`${GRAPH_API_BASE}/${igUserId}/media_publish`, null, {
+    params: { creation_id: carousel.data.id, access_token: accessToken },
+  });
+
+  console.log(`[social] Instagram published ${childIds.length}-photo carousel: media_id=${publish.data.id}`);
+  return publish.data.id;
+}
+
 // Posts to both platforms independently — one failing doesn't block the other.
 // Returns { facebook: { success, id? , error? }, instagram: { success, id?, error? } }
-async function postPhoto(imageUrl, caption) {
+async function postPhotos(imageUrls, caption) {
+  const multi = imageUrls.length > 1;
   if (process.env.SOCIAL_DRY_RUN === 'true') {
-    console.log(`[DRY RUN] Would post to Facebook + Instagram:\n${caption}\nImage: ${imageUrl}`);
+    console.log(`[DRY RUN] Would post to Facebook + Instagram:\n${caption}\nImages (${imageUrls.length}): ${imageUrls.join(', ')}`);
     return {
       facebook: { success: true, id: 'dry-run' },
       instagram: { success: true, id: 'dry-run' },
@@ -54,11 +118,11 @@ async function postPhoto(imageUrl, caption) {
   const instagramReady = !!process.env.IG_BUSINESS_ACCOUNT_ID;
 
   const [facebook, instagram] = await Promise.all([
-    postToFacebook(imageUrl, caption)
+    (multi ? postToFacebookMulti(imageUrls, caption) : postToFacebook(imageUrls[0], caption))
       .then((id) => ({ success: true, id }))
       .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message })),
     instagramReady
-      ? postToInstagram(imageUrl, caption)
+      ? (multi ? postToInstagramCarousel(imageUrls, caption) : postToInstagram(imageUrls[0], caption))
         .then((id) => ({ success: true, id }))
         .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message }))
       : Promise.resolve({ success: false, skipped: true }),
@@ -70,4 +134,7 @@ async function postPhoto(imageUrl, caption) {
   return { facebook, instagram };
 }
 
-module.exports = { postPhoto };
+// One photo is the original path; callers can still pass a single URL.
+const postPhoto = (imageUrl, caption) => postPhotos([imageUrl], caption);
+
+module.exports = { postPhoto, postPhotos };
