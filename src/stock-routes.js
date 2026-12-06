@@ -124,7 +124,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -220,31 +220,36 @@ ${actorNavHtml(req.actor)}
     catch (err) { bounce(res, '/stock/products', 'error', err.message); }
   });
 
-  app.post('/stock/products/import', inv, upload.single('csv'), (req, res) => {
-    if (!req.file) return bounce(res, '/stock/products', 'error', 'Choose the Items.csv file first.');
-    const rows = parseCsv(req.file.buffer.toString('utf8'));
+  // Reads a Toast Items.csv into [{ name, category, qty }] (null when it isn't one).
+  function parseToastItems(buffer) {
+    const rows = parseCsv(buffer.toString('utf8'));
     const head = rows.shift() || [];
     const col = (name) => head.findIndex((h) => h.trim().toLowerCase() === name);
     const iName = col('item'); const iCat = col('sales category'); const iQty = col('qty sold');
-    if (iName < 0) return bounce(res, '/stock/products', 'error', 'That does not look like a Toast Items.csv (no "Item" column).');
-    const minQty = Number(req.body.minQty) || 0;
+    if (iName < 0) return null;
+    return rows.map((r) => ({ name: (r[iName] || '').trim(), category: iCat >= 0 ? r[iCat] : '', qty: Number(r[iQty] || 0) })).filter((r) => r.name);
+  }
+
+  // Adds a product (with a best-guess size) for every Toast item we don't know yet. A
+  // "DBL x" item links to x's bottle at two servings instead of becoming its own product.
+  function importToastItems(items, minQty = 0) {
     const existing = new Set(ledger.listProducts({ includeArchived: true }).map((p) => p.name.toLowerCase()));
     const mapped = new Set(ledger.listPosItems().map((m) => m.toast_item_name.toLowerCase()));
+    const ignored = new Set(ledger.listIgnored().map((n) => n.toLowerCase()));
     const toAdd = []; let skippedLow = 0; let skippedKnown = 0; let doubles = 0;
-    const allNames = new Set(rows.map((r) => (r[iName] || '').trim().toLowerCase()).filter(Boolean));
+    const allNames = new Set(items.map((r) => r.name.toLowerCase()));
     const doubleOf = (name) => { // "DBL Jameson" is two servings of "Jameson", not its own bottle
       const m = name.match(/^dbl\.?\s+(.+)$/i);
       return m && (allNames.has(m[1].toLowerCase()) || existing.has(m[1].toLowerCase()) || mapped.has(m[1].toLowerCase())) ? m[1] : null;
     };
     const doubleLinks = [];
-    for (const r of rows) {
-      const name = (r[iName] || '').trim();
-      if (!name) continue;
-      if (Number(r[iQty] || 0) < minQty) { skippedLow++; continue; }
-      if (existing.has(name.toLowerCase()) || mapped.has(name.toLowerCase())) { skippedKnown++; continue; }
+    for (const r of items) {
+      const name = r.name;
+      if (r.qty < minQty) { skippedLow++; continue; }
+      if (existing.has(name.toLowerCase()) || mapped.has(name.toLowerCase()) || ignored.has(name.toLowerCase())) { skippedKnown++; continue; }
       const base = doubleOf(name);
       if (base) { doubleLinks.push({ name, base }); continue; }
-      const g = guessProduct(name, iCat >= 0 ? r[iCat] : '');
+      const g = guessProduct(name, r.category);
       toAdd.push({ name, category: g.category, unitLabel: g.unitLabel, servingsPerUnit: g.servingsPerUnit, toastItemName: name, servingsPerSale: g.servingsPerSale });
     }
     const result = ledger.importProducts(toAdd);
@@ -254,9 +259,18 @@ ${actorNavHtml(req.actor)}
       const target = productByName.get(d.base.toLowerCase()) || (posByName.get(d.base.toLowerCase()) && { id: posByName.get(d.base.toLowerCase()).product_id });
       if (target) { ledger.mapPosItem(d.name, target.id, 2); doubles++; }
     }
+    return { added: result.added.length, failed: result.skipped.length, doubles, skippedLow, skippedKnown };
+  }
+
+  app.post('/stock/products/import', inv, upload.single('csv'), (req, res) => {
+    if (!req.file) return bounce(res, '/stock/products', 'error', 'Choose the Items.csv file first.');
+    const items = parseToastItems(req.file.buffer);
+    if (!items) return bounce(res, '/stock/products', 'error', 'That does not look like a Toast Items.csv (no "Item" column).');
+    const minQty = Number(req.body.minQty) || 0;
+    const r = importToastItems(items, minQty);
     bounce(res, '/stock/products', 'ok',
-      `Imported ${result.added.length} products${doubles ? ` and linked ${doubles} doubles (DBL) to their single` : ''}. Skipped ${skippedLow} that sold under ${minQty} and ${skippedKnown} already here` +
-      `${result.skipped.length ? `, ${result.skipped.length} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
+      `Imported ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles (DBL) to their single` : ''}. Skipped ${r.skippedLow} that sold under ${minQty} and ${r.skippedKnown} already here` +
+      `${r.failed ? `, ${r.failed} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
   });
 
   app.get('/stock/products/:id', inv, (req, res) => {
@@ -303,12 +317,15 @@ ${actorNavHtml(req.actor)}
   // ----- Receive an invoice -----
   app.get('/stock/receive', inv, (req, res) => {
     const vendors = ledger.listVendors();
+    const recent = vendors.map((v) => ({ v, d: orders.recentDelivery(v.name) })).filter((x) => x.d);
     page(req, res, 'Receive an invoice', `
       ${banner(req)}
+      ${recent.length ? `<div class="error-banner">Already checked in from an order: ${recent.map((x) => `${esc(x.v.name)} (order #${x.d.id})`).join(', ')}. For those, tick "already checked in" below so the stock isn't added twice.</div>` : ''}
       <p class="subtitle">Take a clear photo of the whole invoice. You will review every line before anything is added.</p>
       <form method="POST" action="/stock/receive" enctype="multipart/form-data">
         <input type="file" name="receipt" accept="image/*" required />
         ${vendors.length ? `<div class="row-form"><label>Vendor (optional) <select name="vendor"><option value="">Read it from the invoice</option>${vendors.map((v) => `<option>${esc(v.name)}</option>`).join('')}</select></label></div>` : ''}
+        <label style="display:block;margin:8px 0"><input type="checkbox" name="priceOnly" value="1" /> This delivery was already checked in from an order. Only record the prices and the invoice, don't add the stock again.</label>
         <button type="submit">Read invoice</button>
       </form>`, { current: 'receive' });
   });
@@ -351,6 +368,7 @@ ${actorNavHtml(req.actor)}
         <p class="subtitle">Check every line. Matches come from this vendor's earlier invoices where possible.</p>
         <form method="POST" action="/stock/receive/confirm" id="rf">
           <input type="hidden" name="token" value="${token}" />
+          ${req.body.priceOnly === '1' ? '<input type="hidden" name="priceOnly" value="1" /><p class="pos">Prices only: stock will not change.</p>' : ''}
           <div class="row-form"><label>Vendor <input name="vendor" value="${esc(vendor)}" required /></label>
             <label>Invoice # <input name="invoiceNumber" value="${esc(first.invoiceNumber || '')}" /></label>
             <label>Date <input name="invoiceDate" type="date" value="${esc(first.invoiceDate || '')}" /></label></div>
@@ -396,12 +414,12 @@ ${actorNavHtml(req.actor)}
       ledger.ensureVendor(vendor);
       const out = ledger.receiveInvoice({
         vendorName: vendor, invoiceNumber: b.invoiceNumber || null, invoiceDate: b.invoiceDate || null,
-        imagePath: `invoices/${token}.jpg`, lines, user: req.actor.name,
+        imagePath: `invoices/${token}.jpg`, lines, user: req.actor.name, priceOnly: b.priceOnly === '1',
       });
       for (const a of aliasJobs) ledger.rememberAlias({ productId: a.line.productId, vendorName: vendor, alias: a.alias });
       const created = out.summary.filter((x) => x.created).length;
       const summary = out.summary.map((s) => `${esc(s.name)}: +${s.units} (now ${r1(s.stock)} servings)`).join('<br>');
-      page(req, res, 'Added to stock', `<p class="pos">Invoice recorded${created ? `, ${created} new product${created === 1 ? '' : 's'} created` : ''}.</p><p>${summary}</p>
+      page(req, res, b.priceOnly === '1' ? 'Invoice recorded' : 'Added to stock', `<p class="pos">Invoice recorded${b.priceOnly === '1' ? ' (prices only, stock unchanged)' : ''}${created ? `, ${created} new product${created === 1 ? '' : 's'} created` : ''}.</p><p>${summary}</p>
         <p><a href="/stock">See stock</a> · <a href="/stock/receive">Receive another</a></p>`, { current: 'receive' });
     } catch (err) {
       bounce(res, '/stock/receive', 'error', err.message);
@@ -533,6 +551,9 @@ ${actorNavHtml(req.actor)}
         <label>Delivery takes <input name="leadDays" type="number" min="0" max="14" value="${v.lead_days ?? 2}" class="qty" style="width:60px" /> days</label>
         <label>Order minimum $ <input name="minimum" type="number" step="1" min="0" value="${v.minimum_cents ? v.minimum_cents / 100 : ''}" class="qty" /></label>
       </div>
+      <div class="row-form"><label>Their order confirmations <select name="confirmationTrust">
+        <option value="verify" ${v.confirmation_trust !== 'trusted' ? 'selected' : ''}>can be wrong: check every line at delivery</option>
+        <option value="trusted" ${v.confirmation_trust === 'trusted' ? 'selected' : ''}>are reliable: expect what they confirm</option></select></label></div>
       <div class="row-form"><input name="repEmail" type="email" placeholder="Rep email (approved orders are emailed here)" value="${esc(v.rep_email || '')}" style="flex:1;min-width:200px" />
         <input name="accountNumber" placeholder="Account #" value="${esc(v.account_number || '')}" size="12" /></div>
       <div class="row-form"><input name="notes" placeholder="Notes (rep name, cut-off time)" value="${esc(v.notes || '')}" style="flex:1;min-width:200px" /></div>
@@ -542,7 +563,7 @@ ${actorNavHtml(req.actor)}
     name: String(b.name || '').trim(), orderMethod: METHODS[b.orderMethod] ? b.orderMethod : 'email',
     orderDay: DAYS.includes(b.orderDay) ? b.orderDay : null, leadDays: Math.max(0, Math.min(14, parseInt(b.leadDays, 10) || 0)),
     minimumCents: b.minimum ? Math.round(parseFloat(b.minimum) * 100) : 0, notes: String(b.notes || '').trim() || null,
-    repEmail: String(b.repEmail || '').trim() || null, accountNumber: String(b.accountNumber || '').trim() || null,
+    repEmail: String(b.repEmail || '').trim() || null, accountNumber: String(b.accountNumber || '').trim() || null, confirmationTrust: b.confirmationTrust === 'trusted' ? 'trusted' : 'verify',
   });
 
   app.get('/stock/vendors', inv, (req, res) => {
@@ -688,10 +709,27 @@ ${actorNavHtml(req.actor)}
     const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}</td><td class="num">${lineQty(l)}</td>
       <td class="num hide-sm">${l.unit_cost_cents != null ? money(Math.round(l.units * l.unit_cost_cents)) : '—'}</td></tr>`).join('');
     const btn = (action, label, cls = '', confirmMsg = '') => `<form method="POST" action="/stock/orders/${o.id}/${action}" style="display:inline"${confirmMsg ? ` onsubmit="return confirm('${confirmMsg}')"` : ''}><button type="submit" class="${cls}">${label}</button></form>`;
+    const live = ['approved', 'placed'].includes(o.status);
+    const conf = orders.latestConfirmation(o.id);
+    const CH = { less: 'confirmed fewer', more: 'confirmed more', removed: 'NOT confirmed', added: 'added by vendor' };
+    const diff = conf ? orders.expectedLines(o.id) : [];
+    const confirmHtml = live ? `
+      <h3>Vendor confirmation</h3>
+      ${conf ? `<p class="subtitle">Confirmation${conf.confirmation_number ? ` ${esc(conf.confirmation_number)}` : ''} recorded by ${esc(conf.created_by || '')}. ${diff.some((d) => d.change) ? 'It differs from what you ordered:' : 'It matches your order.'}</p>
+        ${diff.some((d) => d.change) ? `<table class="stock"><tr><th>Product</th><th class="num">Ordered</th><th class="num">Confirmed</th><th></th></tr>${diff.filter((d) => d.change).map((d) => `<tr><td>${esc(d.name)}</td><td class="num">${d.ordered}</td><td class="num">${d.confirmed}</td><td class="neg">${CH[d.change]}</td></tr>`).join('')}</table>` : ''}` :
+        `<p class="subtitle">${o.confirmation_trust === 'trusted' ? `${esc(o.vendor_name)}'s confirmations are normally right, so the delivery check expects what they confirm.` : `${esc(o.vendor_name)}'s confirmations can be wrong. Add it anyway to see what changed, and check every line at delivery.`}</p>`}
+      <details ${conf ? '' : 'open'}><summary>${conf ? 'Replace the confirmation' : 'Add the vendor confirmation'}</summary>
+        <form method="POST" action="/stock/orders/${o.id}/confirmation" enctype="multipart/form-data">
+          <div class="row-form"><input type="file" name="doc" accept="image/*" /> <span class="muted">a photo or screenshot, or paste the text:</span></div>
+          <textarea name="pasted" rows="4" style="width:100%" placeholder="Paste the confirmation email text here"></textarea>
+          <p><button type="submit">Read confirmation</button></p>
+        </form></details>
+      <form method="GET" action="/stock/orders/${o.id}/receive"><p><button type="submit">Delivery arrived: check it in</button></p></form>` : '';
     page(req, res, `Order #${o.id} · ${o.vendor_name}`, `
       ${banner(req)}
       <p class="subtitle">Status: <strong>${esc(o.status)}</strong> · ${o.lines.length} items · about ${money(o.totalCents)}${o.unknownCost ? ` (+${o.unknownCost} with no cost)` : ''} · saved by ${esc(o.created_by || '')}</p>
       <table class="stock"><tr><th>Product</th><th class="num">Qty</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
+      ${confirmHtml}
       <h3>To send</h3>
       <p class="subtitle">${esc(METHODS[o.order_method] || '')}${o.order_day ? ` · ${esc(o.order_day)}` : ''}. Copy this into the email or portal, then mark it placed so next week's suggestions count it as on its way.</p>
       <textarea readonly rows="${Math.min(20, o.lines.length + 3)}" style="width:100%" onclick="this.select()">${esc(orders.orderText(o))}</textarea>
@@ -757,6 +795,238 @@ ${actorNavHtml(req.actor)}
     return { ok: true, message: `Texted the owners about ${out.created.length} item${out.created.length === 1 ? '' : 's'}.`, ...out };
   }
   if (deps.registerIdleJob) deps.registerIdleJob(runIdleCheck);
+
+  // ----- Order confirmations and delivery checks -----
+  const orderLive = (o) => o && ['approved', 'placed'].includes(o.status);
+
+  app.post('/stock/orders/:id/confirmation', inv, upload.single('doc'), async (req, res) => {
+    const id = Number(req.params.id); const o = orders.getOrder(id);
+    if (!orderLive(o)) return bounce(res, '/stock/orders', 'error', 'Add confirmations to an approved or placed order.');
+    const pasted = String(req.body.pasted || '').trim();
+    if (!req.file && !pasted) return bounce(res, `/stock/orders/${id}`, 'error', 'Attach a photo or paste the confirmation text.');
+    try {
+      let lines; let token = '';
+      if (req.file) {
+        const { buffer, mimeType } = await prepareReceiptImage(req.file.buffer);
+        lines = await receipt.extractReceiptLines(buffer, mimeType, { ledger: true, confirmation: true });
+        fs.mkdirSync(INVOICE_DIR, { recursive: true });
+        token = crypto.randomBytes(8).toString('hex');
+        fs.writeFileSync(path.join(INVOICE_DIR, `${token}.jpg`), buffer);
+      } else lines = await receipt.extractReceiptLines(null, null, { ledger: true, confirmation: true, text: pasted });
+      const products = ledger.listProducts();
+      const onOrder = new Set(o.lines.map((l) => l.product_id));
+      const options = (sel) => `<option value="">— skip this line —</option>` + products.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}${onOrder.has(p.id) ? ' (on this order)' : ''}</option>`).join('');
+      const orderProducts = o.lines.map((l) => ({ id: l.product_id, name: l.name }));
+      const rows = lines.map((line) => {
+        const lookup = line.displayName || line.name;
+        const known = ledger.findByAlias(o.vendor_name, line.code) || ledger.findByAlias(o.vendor_name, line.name) || bestProductMatch(lookup, orderProducts) || bestProductMatch(lookup, products);
+        return `<div style="border-top:1px solid rgba(128,128,128,.3);padding:10px 0"><div class="muted">${esc(line.name)}${line.code ? ` · code ${esc(line.code)}` : ''}</div>
+          <input type="hidden" name="rawName" value="${esc(line.name)}" /><input type="hidden" name="code" value="${esc(line.code || '')}" />
+          <div class="row-form"><select name="productId">${options(known ? known.id : '')}</select>
+            <label>Confirmed <input name="units" type="number" step="0.01" min="0" value="${line.count}" class="qty" /></label></div></div>`;
+      }).join('');
+      page(req, res, 'Review confirmation', `
+        <p class="subtitle">Match each line to a product and check the quantity. Lines the vendor left off simply do not appear, and the delivery check will show them as not confirmed.</p>
+        <form method="POST" action="/stock/orders/${id}/confirmation/confirm">
+          <input type="hidden" name="token" value="${token}" />
+          <div class="row-form"><label>Confirmation # <input name="number" value="${esc((lines[0] || {}).invoiceNumber || '')}" /></label></div>
+          ${rows || '<p class="error-banner">No product lines were found.</p>'}
+          <button type="submit">Save confirmation</button>
+        </form>`, { current: 'orders' });
+    } catch (err) {
+      console.error('Confirmation read failed:', err.message);
+      bounce(res, `/stock/orders/${id}`, 'error', `Could not read that confirmation: ${err.message}`);
+    }
+  });
+
+  app.post('/stock/orders/:id/confirmation/confirm', inv, (req, res) => {
+    const id = Number(req.params.id); const b = req.body; const arr = (k) => [].concat(b[k] || []);
+    const o = orders.getOrder(id);
+    try {
+      const ids = arr('productId'); const units = arr('units'); const raw = arr('rawName'); const codes = arr('code');
+      const lines = []; 
+      ids.forEach((pid, i) => { if (pid) lines.push({ productId: Number(pid), units: Number(units[i]), rawName: raw[i] }); });
+      const token = /^[a-f0-9]{16}$/.test(String(b.token || '')) ? String(b.token) : '';
+      orders.saveConfirmation(id, { number: String(b.number || '').trim() || null, imagePath: token ? `invoices/${token}.jpg` : null, lines, user: req.actor.name });
+      ids.forEach((pid, i) => { if (pid) { ledger.rememberAlias({ productId: Number(pid), vendorName: o.vendor_name, alias: codes[i] }); ledger.rememberAlias({ productId: Number(pid), vendorName: o.vendor_name, alias: raw[i] }); } });
+      bounce(res, `/stock/orders/${id}`, 'ok', 'Confirmation saved.');
+    } catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
+  });
+
+  app.get('/stock/orders/:id/receive', inv, (req, res) => {
+    const id = Number(req.params.id); const o = orders.getOrder(id);
+    if (!o) return bounce(res, '/stock/orders', 'error', 'Order not found.');
+    if (!orderLive(o)) return bounce(res, `/stock/orders/${id}`, 'error', `This order is ${o.status}, so it cannot be checked in.`);
+    const verify = o.confirmation_trust !== 'trusted';
+    const exp = orders.expectedLines(id); const conf = orders.latestConfirmation(id);
+    const CH = { less: 'confirmed fewer', more: 'confirmed more', removed: 'not confirmed', added: 'added by vendor' };
+    const rows = exp.map((e) => `<div style="border-top:1px solid rgba(128,128,128,.3);padding:10px 0">
+        <strong>${esc(e.name)}</strong>${e.change ? ` <span class="neg">· ${CH[e.change]}</span>` : ''}
+        <div class="muted" style="font-size:13px">Ordered ${e.ordered}${e.confirmed != null ? ` · vendor confirmed ${e.confirmed}` : ''} · expect <strong>${e.expected}</strong> ${esc(e.unitLabel)}${e.expected === 1 ? '' : 's'}${e.unitsPerCase && ['beer', 'cider'].includes(e.category) ? ` (${r1(e.expected / e.unitsPerCase)} cs)` : ''}</div>
+        <input type="hidden" name="pid" value="${e.productId}" />
+        <div class="row-form"><label>Arrived <input name="arrived_${e.productId}" type="number" step="0.01" min="0" value="${e.expected}" class="qty" /></label>
+          <label>Damaged <input name="damaged_${e.productId}" type="number" step="0.01" min="0" value="0" class="qty" /></label>
+          ${verify ? `<label><input type="checkbox" name="checked_${e.productId}" /> checked</label>` : ''}</div></div>`).join('');
+    page(req, res, `Check in order #${id} · ${o.vendor_name}`, `
+      ${banner(req)}
+      <p class="subtitle">${verify
+        ? `<strong>${esc(o.vendor_name)}'s confirmations can be wrong.</strong> Count what is physically on the truck, line by line, and tick each line once it is checked. Don't sign the driver's paperwork until it is right.`
+        : `${esc(o.vendor_name)}'s confirmation is normally right, so the numbers start as confirmed. Still glance for missing cases and damage before the driver leaves.`}
+        ${conf ? '' : ' (No confirmation on file, so these are the quantities you ordered.)'}</p>
+      <form method="POST" action="/stock/orders/${id}/receive">${rows}
+        <p><button type="submit">Add to stock</button></p></form>
+      <p class="muted">Stock goes up by what arrived undamaged. Anything short, damaged or extra is saved under Claims so you can ask for credit.</p>`, { current: 'orders' });
+  });
+
+  app.post('/stock/orders/:id/receive', inv, async (req, res) => {
+    const id = Number(req.params.id); const o = orders.getOrder(id);
+    if (!o) return bounce(res, '/stock/orders', 'error', 'Order not found.');
+    const b = req.body;
+    try {
+      const lines = [].concat(b.pid || []).map((pid) => ({ productId: Number(pid), arrived: b[`arrived_${pid}`], damaged: b[`damaged_${pid}`], checked: b[`checked_${pid}`] === 'on' }));
+      const out = orders.receiveDelivery(id, lines, { user: req.actor.name, requireChecked: o.confirmation_trust !== 'trusted' });
+      let alert = '';
+      if (out.issues.length) {
+        const kind = { short: 'short', damaged: 'damaged', extra: 'extra' };
+        alert = `${o.vendor_name} delivery (order ${orders.codeOf(id)}) checked in by ${req.actor.name}: ` +
+          out.issues.map((i) => `${i.units} ${i.name} ${kind[i.kind]}`).join(', ') + '. See Claims in the stock app.';
+        if (notifyOwners) await Promise.resolve(notifyOwners(alert)).catch(() => {});
+      }
+      const claimable = out.issues.filter((i) => i.kind !== 'extra').length;
+      page(req, res, 'Delivery checked in', `<p class="pos">Added to stock.${out.issues.length ? ` ${out.issues.length} problem${out.issues.length === 1 ? '' : 's'} recorded${notifyOwners ? ' and the owners were texted' : ''}.` : ' Everything arrived as expected.'}</p>
+        ${out.issues.length ? `<table class="stock">${out.issues.map((i) => `<tr><td>${esc(i.name)}</td><td class="neg">${i.units} ${esc(i.kind)}</td></tr>`).join('')}</table>` : ''}
+        <p>${claimable ? '<a href="/stock/claims">Ask for credit</a> · ' : ''}Got the invoice? <a href="/stock/receive">Enter it</a> to record prices (it will not add the stock again). · <a href="/stock/orders">Orders</a></p>`, { current: 'orders' });
+    } catch (err) { bounce(res, `/stock/orders/${id}/receive`, 'error', err.message); }
+  });
+
+  app.get('/stock/claims', inv, (req, res) => {
+    const open = ledger.listVendors().map((v) => ({ v, issues: orders.listIssues({ status: 'open', vendorId: v.id }) })).filter((x) => x.issues.length);
+    const KIND = { short: 'short-shipped', damaged: 'damaged', extra: 'extra (arrived, not expected)' };
+    const blocks = open.map(({ v, issues }) => {
+      const claim = orders.claimText(v.id);
+      const worth = issues.filter((i) => i.kind !== 'extra' && i.unit_cost_cents != null).reduce((s, i) => s + Math.round(i.units * i.unit_cost_cents), 0);
+      return `<h3 style="margin-bottom:2px">${esc(v.name)}</h3><p class="subtitle" style="margin-top:0">${issues.length} open · about ${money(worth)} to claim${v.rep_email ? ` · ${esc(v.rep_email)}` : ''}</p>
+        <table class="stock">${issues.map((i) => `<tr><td>${esc(i.name)}<div class="muted" style="font-size:12px">order #${i.order_id} · ${esc(new Date(i.received_at).toISOString().slice(0, 10))}</div></td>
+          <td class="num">${i.units} ${esc(KIND[i.kind])}</td>
+          <td class="num" style="white-space:nowrap"><form method="POST" action="/stock/claims/${i.id}/credited" style="display:inline"><button type="submit" class="secondary-btn">${i.kind === 'extra' ? 'Noted' : 'Credited'}</button></form>
+            <form method="POST" action="/stock/claims/${i.id}/dismissed" style="display:inline"><button type="submit" class="secondary-btn">Dismiss</button></form></td></tr>`).join('')}</table>
+        ${claim ? `<p class="subtitle">Copy this to your rep:</p><textarea readonly rows="${Math.min(14, claim.split('\n').length + 1)}" style="width:100%" onclick="this.select()">${esc(claim)}</textarea>` : ''}`;
+    }).join('');
+    page(req, res, 'Delivery claims', `${banner(req)}
+      <p class="subtitle">Shortages and damage found when deliveries were checked in. Ask the rep for credit, then mark each one credited.</p>
+      ${blocks || '<p class="subtitle">Nothing open.</p>'}`, { current: 'claims' });
+  });
+  const claimAction = (status) => app.post(`/stock/claims/:id/${status}`, inv, (req, res) => {
+    try { orders.resolveIssue(Number(req.params.id), status, req.actor.name); bounce(res, '/stock/claims', 'ok', 'Saved.'); }
+    catch (err) { bounce(res, '/stock/claims', 'error', err.message); }
+  });
+  claimAction('credited'); claimAction('dismissed');
+
+  // ----- Go live: checklist, Toast sync check, then the starting count -----
+  const SYNC_DIR = path.join(DATA_DIR, 'sync');
+  const KEG_SIZES = [103, 34, 51];
+
+  app.get('/stock/golive', inv, (req, res) => {
+    const products = ledger.listProducts();
+    const vendors = ledger.listVendors();
+    const pos = ledger.listPosItems();
+    const linkedIds = new Set(pos.map((m) => m.product_id));
+    const noPos = products.filter((p) => !linkedIds.has(p.id));
+    const noVendor = products.filter((p) => !p.vendor_id);
+    const noCost = products.filter((p) => p.cost_cents_per_unit == null);
+    const noPar = products.filter((p) => p.par_servings == null);
+    const oddKegs = products.filter((p) => p.category === 'draft' && !KEG_SIZES.includes(p.servings_per_unit));
+    const emailNoRep = vendors.filter((v) => v.order_method === 'email' && !v.rep_email);
+    const emptyVendors = vendors.filter((v) => !products.some((p) => p.vendor_id === v.id));
+    const sizes = {};
+    for (const p of products) { const k = `${p.category}|${p.unit_label}|${p.servings_per_unit}`; sizes[k] = (sizes[k] || 0) + 1; }
+    const sizeRows = Object.entries(sizes).sort().map(([k, n]) => { const [c, u, sv] = k.split('|'); return `<tr><td>${esc(CATEGORY_LABELS[c] || c)}</td><td>${esc(u)}</td><td class="num">${sv}</td><td class="num">${n}</td></tr>`; }).join('');
+    const counted = ledger.hasOpeningBalance();
+    const emailReady = !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) || process.env.EMAIL_DRY_RUN === 'true';
+    const check = (state, title, detail, link = '') => `<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid rgba(128,128,128,.25)">
+      <div style="width:22px;font-weight:700" class="${state === 'ok' ? 'pos' : state === 'warn' ? '' : 'neg'}">${state === 'ok' ? '✓' : state === 'warn' ? '!' : '✗'}</div>
+      <div><strong>${title}</strong><div class="muted" style="font-size:14px">${detail}${link ? ` · <a href="${link}">fix</a>` : ''}</div></div></div>`;
+    const names = (list) => list.slice(0, 6).map((p) => esc(p.name)).join(', ') + (list.length > 6 ? ` and ${list.length - 6} more` : '');
+    const checks = [
+      check(products.length ? 'ok' : 'bad', 'Products', products.length ? `${products.length} products, ${pos.length} Toast items linked.` : 'None yet. Import your Toast Items.csv below.', products.length ? '' : '/stock/products'),
+      check(noPos.length ? 'warn' : 'ok', 'Every product linked to a Toast item', noPos.length ? `${noPos.length} products have no Toast item, so sales will never take stock off them (${names(noPos)}).` : 'All linked.', noPos.length ? '/stock/products' : ''),
+      check(oddKegs.length ? 'warn' : 'ok', 'Keg sizes', oddKegs.length ? `${oddKegs.length} draft products don't use 103 (half barrel), 34 (sixtel) or 51 (quarter) pints: ${names(oddKegs)}.` : 'Draft products use standard keg sizes (19.2 oz pints).', oddKegs.length ? '/stock/products' : ''),
+      check(noCost.length ? 'warn' : 'ok', 'Costs', noCost.length ? `${noCost.length} products have no cost, so stock value and order totals are incomplete. Entering invoices fills these in.` : 'Every product has a cost.'),
+      check(vendors.length && !noVendor.length ? 'ok' : 'warn', 'Vendors', `${vendors.length} vendors. ${noVendor.length ? `${noVendor.length} products have no vendor and will not appear on a weekly order (${names(noVendor)}).` : 'Every product has a vendor.'}${emptyVendors.length ? ` ${emptyVendors.map((v) => esc(v.name)).join(', ')} supply nothing yet.` : ''}`, '/stock/vendors'),
+      check(emailNoRep.length ? 'warn' : 'ok', 'Rep emails', emailNoRep.length ? `${emailNoRep.map((v) => esc(v.name)).join(', ')} are set to email but have no rep email, so approved orders can't be sent.` : 'Email vendors all have a rep address.', emailNoRep.length ? '/stock/vendors' : ''),
+      check(emailReady ? 'ok' : 'warn', 'Order email', emailReady ? 'The server can send email.' : 'Email is not set up on the server yet (SMTP settings). Approved orders will be approved but not emailed.'),
+      check(noPar.length === products.length ? 'warn' : 'ok', 'Par levels', `${products.length - noPar.length} of ${products.length} have a weekly par. Others are suggested from sales once a week of sales is imported.`),
+      check(counted ? 'ok' : 'bad', 'Starting count', counted ? 'Done. Sales and orders now measure from it.' : 'Not done. Do it last, after the checks above, and before importing any sales.', counted ? '' : '/stock/count'),
+    ].join('');
+    page(req, res, 'Go live', `${banner(req)}
+      <p class="subtitle">Work down this list before you rely on the numbers. The order matters: sync with Toast, fix the items below, do the starting count, then import sales from the day after the count.</p>
+      <h3>1 · Sync with Toast</h3>
+      <p class="subtitle">Upload the newest <em>Items.csv</em> from Toast (Product Mix report). It shows menu items the app doesn't know about, and items it knows that Toast no longer sold, which usually means a rename or a removed item.</p>
+      <form method="POST" action="/stock/golive/sync" enctype="multipart/form-data"><div class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /> <button type="submit">Compare</button></div></form>
+      <h3>2 · Check the setup</h3>${checks}
+      <details><summary>Unit sizes in use</summary><table class="stock"><tr><th>Type</th><th>Unit</th><th class="num">Servings</th><th class="num">Products</th></tr>${sizeRows}</table>
+        <p class="muted">Liquor: 17 per 750 ml, 22 per liter, 39 per 1.75 L (1.5 oz pours). Wine: 5 per bottle. Cans and bottles: 1.</p></details>
+      <h3>3 · Starting count</h3>
+      <p class="subtitle">${counted ? 'The starting count is done.' : 'Count everything on the shelves, in the cooler and in the back. Counts are blind, so nobody sees the expected number. Finishing it sets the starting stock.'}</p>
+      ${counted ? '' : '<form method="GET" action="/stock/count"><button type="submit">Open the count screen</button></form>'}
+      <h3>4 · Then</h3>
+      <p class="subtitle">Import each week's Product Mix on the <a href="/stock/sales">Sales import</a> page, starting the day after the count. Check deliveries in against the order. Count again from time to time under Count / Audit.</p>`, { current: 'golive' });
+  });
+
+  app.post('/stock/golive/sync', inv, upload.single('csv'), (req, res) => {
+    if (!req.file) return bounce(res, '/stock/golive', 'error', 'Choose the Items.csv file first.');
+    const items = parseToastItems(req.file.buffer);
+    if (!items) return bounce(res, '/stock/golive', 'error', 'That does not look like a Toast Items.csv.');
+    const rep = syncReport(items);
+    fs.mkdirSync(SYNC_DIR, { recursive: true });
+    const token = crypto.randomBytes(8).toString('hex');
+    fs.writeFileSync(path.join(SYNC_DIR, `${token}.csv`), req.file.buffer);
+    const products = ledger.listProducts();
+    const posByName = new Map(ledger.listPosItems().map((m) => [m.toast_item_name.toLowerCase(), m]));
+    const productOptions = products.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+    const renames = rep.renames.map((r) => `<form method="POST" action="/stock/golive/sync/link" class="row-form" style="border-top:1px solid rgba(128,128,128,.25);padding-top:6px">
+        <input type="hidden" name="token" value="${token}" /><input type="hidden" name="toastName" value="${esc(r.toast)}" /><input type="hidden" name="productId" value="${r.productId}" /><input type="hidden" name="servings" value="${r.servings}" />
+        <span><strong>${esc(r.toast)}</strong> <span class="muted">looks like the old</span> <strong>${esc(r.old)}</strong></span><button type="submit">Same item, link it</button></form>`).join('');
+    page(req, res, 'Toast sync check', `
+      <p class="subtitle">${items.length} menu items in this file. ${rep.matched} are already linked.</p>
+      ${renames ? `<h3>Probably renamed (${rep.renames.length})</h3>${renames}` : ''}
+      <h3>In Toast, not in the app (${rep.missing.length})</h3>
+      ${rep.missing.length ? `<p class="subtitle">${rep.missing.slice(0, 40).map((m) => esc(m.name)).join(', ')}${rep.missing.length > 40 ? ` and ${rep.missing.length - 40} more` : ''}</p>
+        <form method="POST" action="/stock/golive/sync/add"><input type="hidden" name="token" value="${token}" /><button type="submit">Add them as products</button></form>` : '<p class="subtitle">Nothing missing.</p>'}
+      <h3>In the app, not sold in this file (${rep.unsold.length})</h3>
+      <p class="subtitle">${rep.unsold.length ? `${rep.unsold.slice(0, 40).map((n) => esc(n)).join(', ')}${rep.unsold.length > 40 ? ` and ${rep.unsold.length - 40} more` : ''}. These simply did not sell in this report, were renamed, or were removed from Toast. The idle-items check handles the ones that stay quiet.` : 'Everything the app knows sold.'}</p>
+      <p><a href="/stock/golive">Back to the go-live list</a></p>`, { current: 'golive' });
+  });
+
+  function syncReport(items) {
+    const linked = new Map(ledger.listPosItems().map((m) => [m.toast_item_name.toLowerCase(), m]));
+    const ignored = new Set(ledger.listIgnored().map((n) => n.toLowerCase()));
+    const inFile = new Set(items.map((i) => i.name.toLowerCase()));
+    const missing = items.filter((i) => !linked.has(i.name.toLowerCase()) && !ignored.has(i.name.toLowerCase()) && !/^dbl\.?\s+/i.test(i.name));
+    const unsoldItems = [...linked.values()].filter((m) => !inFile.has(m.toast_item_name.toLowerCase()));
+    const renames = [];
+    for (const m of missing) {
+      const cand = bestProductMatch(m.name, unsoldItems.map((u) => ({ id: u.product_id, name: u.toast_item_name, servings: u.servings_per_sale })));
+      if (cand) renames.push({ toast: m.name, old: cand.name, productId: cand.id, servings: cand.servings });
+    }
+    return { matched: items.filter((i) => linked.has(i.name.toLowerCase())).length, missing, unsold: unsoldItems.map((u) => u.toast_item_name), renames };
+  }
+  const syncItemsFor = (token) => {
+    if (!/^[a-f0-9]{16}$/.test(String(token || ''))) return null;
+    try { return parseToastItems(fs.readFileSync(path.join(SYNC_DIR, `${token}.csv`))); } catch (e) { return null; }
+  };
+  app.post('/stock/golive/sync/add', inv, (req, res) => {
+    const items = syncItemsFor(req.body.token);
+    if (!items) return bounce(res, '/stock/golive', 'error', 'That comparison expired. Upload the file again.');
+    const r = importToastItems(items, 0);
+    bounce(res, '/stock/golive', 'ok', `Added ${r.added} products${r.doubles ? ` and linked ${r.doubles} doubles` : ''}. Check their sizes on the Products page.`);
+  });
+  app.post('/stock/golive/sync/link', inv, (req, res) => {
+    try {
+      ledger.mapPosItem(String(req.body.toastName || ''), Number(req.body.productId), Number(req.body.servings) || 1);
+      bounce(res, '/stock/golive', 'ok', `Linked ${req.body.toastName}. Upload the file again to see what is left.`);
+    } catch (err) { bounce(res, '/stock/golive', 'error', err.message); }
+  });
 
   // ----- Counts and audits -----
   app.get('/stock/count', aud, (req, res) => {

@@ -40,7 +40,13 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
   // Venues that track stock in the app's own ledger (no POS inventory) also
   // want kegs, the price paid per line, and the invoice header. Last Resort
   // (Clover) doesn't pass opts.ledger, so its prompt and results are unchanged.
-  const ledgerNote = opts.ledger
+  const confirmNote = opts.confirmation
+    ? '\n\nTHIS DOCUMENT IS AN ORDER CONFIRMATION, not an invoice: it lists what the vendor says it will deliver. ' +
+      'Put the confirmation/order number in "invoiceNumber" and the expected delivery date in "invoiceDate". ' +
+      'Quantities are quantities being delivered; leave out lines marked out of stock, backordered or cancelled ' +
+      '(or set their count to 0).'
+    : '';
+  const ledgerNote = (opts.ledger
     ? '\n\nEXTRA RULES FOR THIS VENUE (these override the skip rules above): DO include draft/keg ' +
       'lines as countable products: set "count" to the number of kegs received and "kegSize" to one of ' +
       '"half barrel", "sixtel", "quarter barrel", "other" (leave out deposit and rental lines). ' +
@@ -48,7 +54,7 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
       'a number, or null), "invoiceNumber" (the invoice/ticket number printed on the document, or ""), ' +
       '"invoiceDate" (yyyy-mm-dd, or ""), and "vendor" (the distributor/seller name at the top, or ""). ' +
       'Repeat the same invoiceNumber, invoiceDate and vendor on every line.'
-    : '';
+    : '') + confirmNote;
 
   const response = await axios.post(
     'https://api.anthropic.com/v1/messages',
@@ -64,10 +70,9 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
         {
           role: 'user',
           content: [
-            {
-              type: 'image',
-              source: { type: 'base64', media_type: mimeType, data: imageBuffer.toString('base64') },
-            },
+            opts.text
+              ? { type: 'text', text: `The document, as pasted text:\n\n${String(opts.text).slice(0, 60000)}` }
+              : { type: 'image', source: { type: 'base64', media_type: mimeType, data: imageBuffer.toString('base64') } },
             {
               type: 'text',
               text:

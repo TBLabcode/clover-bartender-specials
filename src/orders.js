@@ -114,7 +114,7 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   }
 
   function getOrder(id) {
-    const o = db.prepare(`SELECT o.*, v.name AS vendor_name, v.order_method, v.order_day, v.minimum_cents, v.rep_email, v.account_number FROM orders o
+    const o = db.prepare(`SELECT o.*, v.name AS vendor_name, v.order_method, v.order_day, v.minimum_cents, v.rep_email, v.account_number, v.confirmation_trust FROM orders o
       JOIN vendors v ON v.id = o.vendor_id WHERE o.id = ?`).get(id);
     if (!o) return null;
     const lines = db.prepare(`SELECT l.*, p.name, p.unit_label, p.units_per_case, p.category FROM order_lines l
@@ -242,7 +242,145 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
     return [`Order for ${order.vendor_name}`, '', ...order.lines.map((l) => `${qty(l)} - ${l.name}`)].join('\n');
   }
 
-  return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf, SAFETY, MIN_HISTORY_DAYS };
+  // ---------- vendor confirmations and delivery checks ----------
+  // A confirmation says what the vendor intends to send. We keep the latest one per
+  // order, compare it with what was ordered, and use it as the "expected" list when
+  // the truck arrives. What actually arrives is counted at the door.
+  function latestConfirmation(orderId) {
+    const c = db.prepare('SELECT * FROM order_confirmations WHERE order_id = ? ORDER BY id DESC LIMIT 1').get(orderId);
+    if (!c) return null;
+    const lines = db.prepare(`SELECT l.*, p.name FROM order_confirmation_lines l JOIN products p ON p.id = l.product_id
+      WHERE l.confirmation_id = ? ORDER BY lower(p.name)`).all(c.id);
+    return { ...c, lines };
+  }
+
+  function saveConfirmation(orderId, { number = null, imagePath = null, lines, user = null }) {
+    const o = getOrder(orderId);
+    if (!o) throw new Error('Order not found.');
+    if (!['approved', 'placed'].includes(o.status)) throw new Error('A confirmation can only be added to an approved or placed order.');
+    const merged = new Map();
+    for (const l of lines || []) {
+      const units = Number(l.units);
+      if (!l.productId || !Number.isFinite(units) || units < 0) continue;
+      const m = merged.get(l.productId) || { productId: l.productId, units: 0, rawName: l.rawName || null };
+      m.units += units; merged.set(l.productId, m);
+    }
+    if (!merged.size) throw new Error('No confirmation lines were matched to products.');
+    return db.transaction(() => {
+      const id = db.prepare('INSERT INTO order_confirmations (order_id, confirmation_number, image_path, created_by, created_at) VALUES (?,?,?,?,?)')
+        .run(orderId, number || null, imagePath, user, now()).lastInsertRowid;
+      for (const m of merged.values()) {
+        if (!ledger.getProduct(m.productId)) throw new Error('Unknown product on the confirmation.');
+        db.prepare('INSERT INTO order_confirmation_lines (confirmation_id, product_id, raw_name, units) VALUES (?,?,?,?)').run(id, m.productId, m.rawName, m.units);
+      }
+      return id;
+    })();
+  }
+
+  // Every product on the order and/or its confirmation, with what was asked, what the
+  // vendor confirmed, and what we expect to see on the truck.
+  function expectedLines(orderId) {
+    const o = getOrder(orderId);
+    if (!o) return [];
+    const conf = latestConfirmation(orderId);
+    const rows = new Map();
+    for (const l of o.lines) {
+      rows.set(l.product_id, { productId: l.product_id, name: l.name, unitLabel: l.unit_label, unitsPerCase: l.units_per_case, category: l.category,
+        ordered: l.units, confirmed: conf ? 0 : null, unitCostCents: l.unit_cost_cents });
+    }
+    if (conf) {
+      for (const l of conf.lines) {
+        const p = ledger.getProduct(l.product_id);
+        const r = rows.get(l.product_id) || { productId: l.product_id, name: p.name, unitLabel: p.unit_label, unitsPerCase: p.units_per_case, category: p.category,
+          ordered: 0, confirmed: 0, unitCostCents: p.cost_cents_per_unit };
+        r.confirmed = l.units; rows.set(l.product_id, r);
+      }
+    }
+    return [...rows.values()].map((r) => {
+      const expected = r.confirmed != null ? r.confirmed : r.ordered;
+      let change = null;
+      if (r.confirmed != null) {
+        if (r.ordered === 0) change = 'added';
+        else if (r.confirmed === 0) change = 'removed';
+        else if (r.confirmed < r.ordered) change = 'less';
+        else if (r.confirmed > r.ordered) change = 'more';
+      }
+      return { ...r, expected, change };
+    }).sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  }
+
+  // Stock goes up by what actually arrived undamaged. Shortages, damage and surprise
+  // extras are written down as issues so credits can be claimed.
+  // lines: [{ productId, arrived, damaged, checked }]
+  function receiveDelivery(orderId, lines, { user = null, requireChecked = false, imagePath = null } = {}) {
+    return db.transaction(() => {
+      const o = getOrder(orderId);
+      if (!o) throw new Error('Order not found.');
+      if (!['approved', 'placed'].includes(o.status)) throw new Error(`This order is ${o.status}, so it cannot be received.`);
+      const expected = expectedLines(orderId);
+      const byId = new Map((lines || []).map((l) => [Number(l.productId), l]));
+      const summary = []; const issues = [];
+      for (const e of expected) {
+        const l = byId.get(e.productId);
+        if (!l) throw new Error(`${e.name} is missing from the check. Enter how many arrived (0 if none).`);
+        if (requireChecked && !l.checked) throw new Error(`Tick ${e.name} once you have checked it against the delivery.`);
+        const arrived = Number(l.arrived); const damaged = Number(l.damaged || 0);
+        if (!(arrived >= 0) || !(damaged >= 0)) throw new Error(`${e.name}: quantities cannot be negative.`);
+        if (damaged > arrived) throw new Error(`${e.name}: more damaged than arrived.`);
+        const product = ledger.getProduct(e.productId);
+        const good = arrived - damaged;
+        if (good > 0) {
+          ledger.recordMovement({ productId: product.id, qty: good * product.servings_per_unit, type: 'receipt', refType: 'order', refId: orderId, user,
+            note: `Delivery check: ${good} of ${e.expected} expected` });
+        }
+        const add = (kind, units) => {
+          db.prepare('INSERT INTO order_issues (order_id, vendor_id, product_id, kind, units, unit_cost_cents, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)')
+            .run(orderId, o.vendor_id, product.id, kind, units, e.unitCostCents ?? product.cost_cents_per_unit, user, now());
+          issues.push({ kind, units, name: product.name, unitLabel: product.unit_label });
+        };
+        if (arrived < e.expected) add('short', e.expected - arrived);
+        if (damaged > 0) add('damaged', damaged);
+        if (arrived > e.expected) add('extra', arrived - e.expected);
+        summary.push({ productId: product.id, name: product.name, expected: e.expected, arrived, damaged, stock: ledger.stockOf(product.id) / product.servings_per_unit });
+      }
+      db.prepare("UPDATE orders SET status = 'received', received_at = ?, received_by = ? WHERE id = ?").run(now(), user, orderId);
+      return { summary, issues };
+    })();
+  }
+
+  // An order whose stock was already added by a delivery check recently (so its invoice should only record prices).
+  const recentDelivery = (vendorName, days = 7) => db.prepare(`SELECT o.id, o.received_at FROM orders o JOIN vendors v ON v.id = o.vendor_id
+    WHERE v.name = ? AND o.status = 'received' AND o.received_by IS NOT NULL AND o.received_at > ? ORDER BY o.received_at DESC LIMIT 1`)
+    .get(vendorName, now() - days * 86400000) || null;
+
+  const listIssues = ({ status = 'open', vendorId = null } = {}) => db.prepare(`SELECT i.*, p.name, p.unit_label, v.name AS vendor_name, o.received_at
+    FROM order_issues i JOIN products p ON p.id = i.product_id LEFT JOIN vendors v ON v.id = i.vendor_id JOIN orders o ON o.id = i.order_id
+    WHERE i.status = ? ${vendorId ? 'AND i.vendor_id = ?' : ''} ORDER BY v.name, i.id DESC`).all(...(vendorId ? [status, vendorId] : [status]));
+
+  function resolveIssue(id, status, user = null) {
+    if (!['credited', 'dismissed'].includes(status)) throw new Error('Unknown status.');
+    const r = db.prepare("UPDATE order_issues SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'open'").run(status, user, now(), id);
+    if (!r.changes) throw new Error('That issue was already settled.');
+  }
+
+  // Text to paste to a rep when asking for credit.
+  function claimText(vendorId) {
+    const rows = listIssues({ status: 'open', vendorId }).filter((i) => i.kind !== 'extra');
+    if (!rows.length) return '';
+    const v = ledger.getVendor(vendorId);
+    const kind = { short: 'short-shipped (not delivered)', damaged: 'damaged on delivery' };
+    const byOrder = new Map();
+    for (const r of rows) (byOrder.get(r.order_id) || byOrder.set(r.order_id, []).get(r.order_id)).push(r);
+    const parts = [];
+    for (const [orderId, list] of byOrder) {
+      parts.push(`Order #${orderId} (received ${new Date(list[0].received_at).toISOString().slice(0, 10)}):`);
+      for (const r of list) parts.push(`- ${r.units} ${r.unit_label}${r.units === 1 ? '' : 's'} ${r.name}: ${kind[r.kind]}`);
+    }
+    return `Hello ${v ? v.name : ''},\n\nThese items on our recent deliveries did not arrive as expected. Please credit our account:\n\n${parts.join('\n')}\n\nThank you,\n${venueName}`;
+  }
+
+  return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf,
+    latestConfirmation, saveConfirmation, expectedLines, receiveDelivery, listIssues, resolveIssue, claimText, recentDelivery, SAFETY, MIN_HISTORY_DAYS };
 }
 
 module.exports = { makeOrders };

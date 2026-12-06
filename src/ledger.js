@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS vendors (
   notes TEXT,
   lead_days INTEGER NOT NULL DEFAULT 2,          -- days from ordering to delivery
   rep_email TEXT,                                -- where an approved order is emailed
-  account_number TEXT                            -- our account with this vendor, shown on the order
+  account_number TEXT,                           -- our account with this vendor, shown on the order
+  confirmation_trust TEXT NOT NULL DEFAULT 'verify'  -- 'trusted': the confirmation is what will arrive; 'verify': check every line on the truck
 );
 
 CREATE TABLE IF NOT EXISTS products (
@@ -134,7 +135,39 @@ CREATE TABLE IF NOT EXISTS orders (
   approved_by TEXT,
   approved_at INTEGER,
   sent_at INTEGER,
-  send_error TEXT
+  send_error TEXT,
+  received_by TEXT
+);
+-- What the vendor said it will deliver (a photo/screenshot or pasted text of their confirmation).
+CREATE TABLE IF NOT EXISTS order_confirmations (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  confirmation_number TEXT,
+  image_path TEXT,
+  created_by TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_confirmation_lines (
+  id INTEGER PRIMARY KEY,
+  confirmation_id INTEGER NOT NULL REFERENCES order_confirmations(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  raw_name TEXT,
+  units REAL NOT NULL
+);
+-- Things that did not arrive as expected, kept so credits can be claimed from the vendor.
+CREATE TABLE IF NOT EXISTS order_issues (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  vendor_id INTEGER REFERENCES vendors(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  kind TEXT NOT NULL,                            -- short | damaged | extra
+  units REAL NOT NULL,
+  unit_cost_cents INTEGER,
+  status TEXT NOT NULL DEFAULT 'open',           -- open | credited | dismissed
+  created_by TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_by TEXT,
+  resolved_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS order_lines (
   id INTEGER PRIMARY KEY,
@@ -198,6 +231,8 @@ function open(dbPath = DEFAULT_PATH) {
   ensureColumn('vendors', 'lead_days', 'INTEGER NOT NULL DEFAULT 2');
   ensureColumn('vendors', 'rep_email', 'TEXT');
   ensureColumn('vendors', 'account_number', 'TEXT');
+  ensureColumn('vendors', 'confirmation_trust', "TEXT NOT NULL DEFAULT 'verify'");
+  ensureColumn('orders', 'received_by', 'TEXT');
   for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
   return makeLedger(db);
 }
@@ -207,24 +242,24 @@ function makeLedger(db) {
   const round = (n) => Math.round(n * 1000) / 1000;
 
   // ---------- vendors ----------
-  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null, leadDays = 2, repEmail = null, accountNumber = null }) {
+  function upsertVendor({ name, orderMethod = 'email', orderDay = null, minimumCents = 0, notes = null, leadDays = 2, repEmail = null, accountNumber = null, confirmationTrust = 'verify' }) {
     const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
     if (existing) {
-      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=? WHERE id=?')
-        .run(orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber, existing.id);
+      db.prepare('UPDATE vendors SET order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=?, confirmation_trust=? WHERE id=?')
+        .run(orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber, confirmationTrust === 'trusted' ? 'trusted' : 'verify', existing.id);
       return existing.id;
     }
-    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes, lead_days, rep_email, account_number) VALUES (?,?,?,?,?,?,?,?)')
-      .run(name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber).lastInsertRowid;
+    return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes, lead_days, rep_email, account_number, confirmation_trust) VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber, confirmationTrust === 'trusted' ? 'trusted' : 'verify').lastInsertRowid;
   }
   const getVendor = (id) => db.prepare('SELECT * FROM vendors WHERE id = ?').get(id) || null;
-  function updateVendor(id, { name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber }) {
+  function updateVendor(id, { name, orderMethod, orderDay, minimumCents, notes, leadDays, repEmail, accountNumber, confirmationTrust }) {
     if (!getVendor(id)) throw new Error('Unknown vendor.');
     if (!String(name || '').trim()) throw new Error('A vendor needs a name.');
     if (repEmail && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(repEmail)) throw new Error('That rep email does not look right.');
     try {
-      db.prepare('UPDATE vendors SET name=?, order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=? WHERE id=?')
-        .run(String(name).trim(), orderMethod || 'email', orderDay || null, minimumCents || 0, notes || null, leadDays ?? 2, repEmail || null, accountNumber || null, id);
+      db.prepare('UPDATE vendors SET name=?, order_method=?, order_day=?, minimum_cents=?, notes=?, lead_days=?, rep_email=?, account_number=?, confirmation_trust=? WHERE id=?')
+        .run(String(name).trim(), orderMethod || 'email', orderDay || null, minimumCents || 0, notes || null, leadDays ?? 2, repEmail || null, accountNumber || null, confirmationTrust === 'trusted' ? 'trusted' : 'verify', id);
     } catch (err) {
       if (/UNIQUE/.test(err.message)) throw new Error(`There is already a vendor named "${name}".`);
       throw err;
@@ -304,7 +339,7 @@ function makeLedger(db) {
 
   // ---------- invoices ----------
   // lines: [{ productId, units, unitCostCents? }]  (units = bottles/cans/kegs received)
-  function receiveInvoice({ vendorName, invoiceNumber = null, invoiceDate = null, totalCents = null, imagePath = null, lines, user = null }) {
+  function receiveInvoice({ vendorName, invoiceNumber = null, invoiceDate = null, totalCents = null, imagePath = null, lines, user = null, priceOnly = false }) {
     if (!lines || !lines.length) throw new Error('An invoice needs at least one line.');
     const tx = db.transaction(() => {
       let invoiceId;
@@ -326,11 +361,14 @@ function makeLedger(db) {
         if (!product) throw new Error(`Unknown product ${line.productId}.`);
         const units = Number(line.units);
         if (!(units > 0)) throw new Error(`${product.name}: quantity must be greater than zero.`);
-        recordMovement({
-          productId: product.id, qty: units * product.servings_per_unit, type: 'receipt',
-          refType: 'invoice', refId: invoiceId, user,
-          note: `${units} ${product.unit_label}${units === 1 ? '' : 's'}`,
-        });
+        // priceOnly: a delivery check already added this stock, so the invoice just records prices.
+        if (!priceOnly) {
+          recordMovement({
+            productId: product.id, qty: units * product.servings_per_unit, type: 'receipt',
+            refType: 'invoice', refId: invoiceId, user,
+            note: `${units} ${product.unit_label}${units === 1 ? '' : 's'}`,
+          });
+        }
         if (line.unitCostCents != null) {
           db.prepare('UPDATE products SET cost_cents_per_unit = ? WHERE id = ?').run(line.unitCostCents, product.id);
         }
@@ -338,7 +376,7 @@ function makeLedger(db) {
         summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id), created: !!line.newProduct });
       }
       // The oldest order we are waiting on from this vendor has now arrived.
-      const waiting = db.prepare(`SELECT id FROM orders WHERE status IN ('approved','placed')
+      const waiting = priceOnly ? null : db.prepare(`SELECT id FROM orders WHERE status IN ('approved','placed')
         AND vendor_id = (SELECT id FROM vendors WHERE name = ?) ORDER BY COALESCE(placed_at, approved_at) LIMIT 1`).get(vendorName);
       if (waiting) db.prepare("UPDATE orders SET status = 'received', received_at = ?, received_invoice_id = ? WHERE id = ?").run(now(), invoiceId, waiting.id);
       return { invoiceId, summary };
@@ -584,6 +622,8 @@ function makeLedger(db) {
     FROM sales_import_lines l JOIN sales_imports i ON i.id = l.import_id
     WHERE l.applied = 0 AND i.voided_at IS NULL GROUP BY lower(l.toast_item_name) ORDER BY qty DESC`).all();
 
+  const listIgnored = () => db.prepare('SELECT toast_item_name FROM pos_ignored').all().map((r) => r.toast_item_name);
+
   function ignorePosItem(name) {
     const n = String(name || '').trim();
     if (!n) throw new Error('Missing item name.');
@@ -621,7 +661,7 @@ function makeLedger(db) {
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
     mapPosItem, listPosItems, unmapPosItem,
-    importSales, applyPendingSales, pendingSales, ignorePosItem, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
+    importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
     receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
   };
