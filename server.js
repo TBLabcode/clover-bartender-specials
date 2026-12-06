@@ -19,6 +19,7 @@ const db = require('./src/db');
 const scheduler = require('./src/scheduler');
 const auth = require('./src/auth');
 const social = require('./src/social');
+const { withHashtags } = require('./src/hashtags');
 const receipt = require('./src/receipt');
 const { prepareReceiptImage } = require('./src/image');
 
@@ -933,7 +934,9 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
   const imageUrls = files.map((f) => `${req.protocol}://${req.get('host')}/uploads/${f.filename}`);
 
   try {
-    const result = await social.postPhotos(imageUrls, caption);
+    // Hashtags are added automatically (see src/hashtags.js). The duplicate
+    // check above used the bartender's own caption, since the tags vary.
+    const result = await social.postPhotos(imageUrls, withHashtags(caption));
     removeFiles();
 
     const lines = [
