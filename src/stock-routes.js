@@ -122,7 +122,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -224,18 +224,32 @@ ${actorNavHtml(req.actor)}
     const minQty = Number(req.body.minQty) || 0;
     const existing = new Set(ledger.listProducts({ includeArchived: true }).map((p) => p.name.toLowerCase()));
     const mapped = new Set(ledger.listPosItems().map((m) => m.toast_item_name.toLowerCase()));
-    const toAdd = []; let skippedLow = 0; let skippedKnown = 0;
+    const toAdd = []; let skippedLow = 0; let skippedKnown = 0; let doubles = 0;
+    const allNames = new Set(rows.map((r) => (r[iName] || '').trim().toLowerCase()).filter(Boolean));
+    const doubleOf = (name) => { // "DBL Jameson" is two servings of "Jameson", not its own bottle
+      const m = name.match(/^dbl\.?\s+(.+)$/i);
+      return m && (allNames.has(m[1].toLowerCase()) || existing.has(m[1].toLowerCase()) || mapped.has(m[1].toLowerCase())) ? m[1] : null;
+    };
+    const doubleLinks = [];
     for (const r of rows) {
       const name = (r[iName] || '').trim();
       if (!name) continue;
       if (Number(r[iQty] || 0) < minQty) { skippedLow++; continue; }
       if (existing.has(name.toLowerCase()) || mapped.has(name.toLowerCase())) { skippedKnown++; continue; }
+      const base = doubleOf(name);
+      if (base) { doubleLinks.push({ name, base }); continue; }
       const g = guessProduct(name, iCat >= 0 ? r[iCat] : '');
       toAdd.push({ name, category: g.category, unitLabel: g.unitLabel, servingsPerUnit: g.servingsPerUnit, toastItemName: name, servingsPerSale: g.servingsPerSale });
     }
     const result = ledger.importProducts(toAdd);
+    const productByName = new Map(ledger.listProducts({ includeArchived: true }).map((p) => [p.name.toLowerCase(), p]));
+    const posByName = new Map(ledger.listPosItems().map((m) => [m.toast_item_name.toLowerCase(), m]));
+    for (const d of doubleLinks) {
+      const target = productByName.get(d.base.toLowerCase()) || (posByName.get(d.base.toLowerCase()) && { id: posByName.get(d.base.toLowerCase()).product_id });
+      if (target) { ledger.mapPosItem(d.name, target.id, 2); doubles++; }
+    }
     bounce(res, '/stock/products', 'ok',
-      `Imported ${result.added.length} products. Skipped ${skippedLow} that sold under ${minQty} and ${skippedKnown} already here` +
+      `Imported ${result.added.length} products${doubles ? ` and linked ${doubles} doubles (DBL) to their single` : ''}. Skipped ${skippedLow} that sold under ${minQty} and ${skippedKnown} already here` +
       `${result.skipped.length ? `, ${result.skipped.length} failed` : ''}. Check the sizes: liquor assumes 17 servings per 750ml bottle, kegs assume 19.2 oz imperial pints (half barrel 103, sixtel 34).`);
   });
 
@@ -398,6 +412,106 @@ ${actorNavHtml(req.actor)}
     const i = ledger.getInvoice(Number(req.params.id));
     if (!i || !i.image_path || !/^invoices\/[a-f0-9]{16}\.jpg$/.test(i.image_path)) return res.status(404).send('No photo.');
     res.sendFile(path.join(DATA_DIR, i.image_path));
+  });
+
+  // ----- Sales import (Toast Product Mix) -----
+  function salesPage(req, res) {
+    const imports = ledger.listSalesImports();
+    const pending = ledger.pendingSales();
+    const last = ledger.lastFinalizedCount();
+    const products = ledger.listProducts();
+    const productOptions = products.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+    const today = new Date().toISOString().slice(0, 10);
+    const pendingHtml = pending.length ? `
+      <h3>Not linked to a product yet (${pending.length})</h3>
+      <p class="subtitle">These sold, but no stock was taken off for them. Link each to the product it pours from, add it as a new product, or ignore it if it never uses stock (food, retail, soda).</p>
+      ${pending.map((p) => {
+        const g = guessProduct(p.name);
+        return `<div style="border-top:1px solid rgba(128,128,128,.25);padding:8px 0">
+        <strong>${esc(p.name)}</strong> <span class="muted">· ${p.qty} sold</span>
+        <form method="POST" action="/stock/sales/link" class="row-form">
+          <input type="hidden" name="name" value="${esc(p.name)}" />
+          <select name="productId" required><option value="">Pours from…</option>${productOptions}</select>
+          <label>Servings per sale <input name="servingsPerSale" type="number" step="0.01" min="0.01" value="1" class="qty" /></label>
+          <button type="submit">Link</button>
+        </form>
+        <form method="POST" action="/stock/sales/create" class="row-form" style="display:inline">
+          <input type="hidden" name="name" value="${esc(p.name)}" />
+          <button type="submit" class="secondary-btn">Add as new ${esc(g.category)} product</button>
+        </form>
+        <form method="POST" action="/stock/sales/ignore" class="row-form" style="display:inline">
+          <input type="hidden" name="name" value="${esc(p.name)}" />
+          <button type="submit" class="secondary-btn">Ignore</button>
+        </form></div>`;
+      }).join('')}` : '';
+    const rows = imports.map((i) => `<tr${i.voided_at ? ' style="opacity:.5;text-decoration:line-through"' : ''}>
+      <td>${esc(i.range_start)} to ${esc(i.range_end)}</td><td class="num">${Math.round(i.units)}</td><td class="num hide-sm">${i.matched}${i.pending ? ` + ${i.pending} waiting` : ''}</td>
+      <td class="muted hide-sm">${esc(i.imported_by || '')}</td>
+      <td>${i.voided_at ? 'undone' : `<form method="POST" action="/stock/sales/${i.id}/undo" onsubmit="return confirm('Undo this import? Stock goes back up by what it took off.')" style="margin:0"><button type="submit" class="secondary-btn">Undo</button></form>`}</td></tr>`).join('');
+    page(req, res, 'Sales import', `
+      ${banner(req)}
+      <p class="subtitle">Upload the <em>Items.csv</em> from a Toast Product Mix report. Each item sold takes stock off its linked product. Run it once a week for the days since the last import.</p>
+      ${last ? `<p class="subtitle">Last count finalized ${esc(new Date(last.finalized_at).toISOString().slice(0, 10))}. Sales dates must start after that day.</p>`
+        : '<p class="subtitle">No count yet. Do the starting count first so sales have something to come off of.</p>'}
+      <form method="POST" action="/stock/sales/import" enctype="multipart/form-data">
+        <div class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /></div>
+        <div class="row-form"><label>First day <input type="date" name="rangeStart" required max="${today}" /></label>
+          <label>Last day <input type="date" name="rangeEnd" required max="${today}" /></label></div>
+        <div class="row-form"><label><input type="checkbox" name="allowBeforeCount" value="1" /> Include days the last count already covers</label></div>
+        <button type="submit">Import sales</button>
+      </form>
+      ${pendingHtml}
+      <h3>Imports</h3>
+      ${rows ? `<table class="stock"><tr><th>Days covered</th><th class="num">Units</th><th class="num hide-sm">Linked</th><th class="hide-sm">By</th><th></th></tr>${rows}</table>` : '<p class="subtitle">None yet.</p>'}`,
+    { current: 'sales' });
+  }
+  app.get('/stock/sales', inv, salesPage);
+
+  app.post('/stock/sales/import', inv, upload.single('csv'), (req, res) => {
+    if (!req.file) return bounce(res, '/stock/sales', 'error', 'Choose the Items.csv file first.');
+    const rows = parseCsv(req.file.buffer.toString('utf8'));
+    const head = rows.shift() || [];
+    const col = (name) => head.findIndex((h) => h.trim().toLowerCase() === name);
+    const iName = col('item'); const iQty = col('qty sold');
+    if (iName < 0 || iQty < 0) return bounce(res, '/stock/sales', 'error', 'That does not look like a Toast Items.csv (it needs "Item" and "Qty sold" columns).');
+    try {
+      const result = ledger.importSales({
+        rows: rows.map((r) => ({ name: r[iName], qty: Number(r[iQty]) })),
+        rangeStart: req.body.rangeStart, rangeEnd: req.body.rangeEnd,
+        fileHash: crypto.createHash('sha256').update(req.file.buffer).digest('hex'),
+        user: req.actor.name, allowBeforeCount: req.body.allowBeforeCount === '1',
+      });
+      const waiting = result.unmatched.length;
+      bounce(res, '/stock/sales', 'ok', `Imported ${result.matched} items${result.ignored ? `, ${result.ignored} ignored` : ''}.${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} still need a product link (below).` : ' Everything was linked.'}`);
+    } catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
+  });
+
+  app.post('/stock/sales/link', inv, (req, res) => {
+    try {
+      const productId = Number(req.body.productId);
+      if (!ledger.getProduct(productId)) throw new Error('Pick the product it pours from.');
+      ledger.mapPosItem(req.body.name, productId, Number(req.body.servingsPerSale) || 1);
+      const n = ledger.applyPendingSales({ user: req.actor.name });
+      bounce(res, '/stock/sales', 'ok', `Linked ${req.body.name}. Took stock off for ${n} waiting item${n === 1 ? '' : 's'}.`);
+    } catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
+  });
+  app.post('/stock/sales/create', inv, (req, res) => {
+    try {
+      const name = String(req.body.name || '').trim();
+      const g = guessProduct(name);
+      const id = ledger.addProduct({ name, category: g.category, unitLabel: g.unitLabel, servingsPerUnit: g.servingsPerUnit });
+      ledger.mapPosItem(name, id, g.servingsPerSale);
+      ledger.applyPendingSales({ user: req.actor.name });
+      bounce(res, '/stock/sales', 'ok', `Added ${name} as a new product (stock starts at zero, so count it at the next audit and check its size).`);
+    } catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
+  });
+  app.post('/stock/sales/ignore', inv, (req, res) => {
+    try { ledger.ignorePosItem(req.body.name); ledger.applyPendingSales({ user: req.actor.name }); bounce(res, '/stock/sales', 'ok', `Ignoring ${req.body.name} from now on.`); }
+    catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
+  });
+  app.post('/stock/sales/:id/undo', inv, (req, res) => {
+    try { const n = ledger.undoSalesImport(Number(req.params.id), { user: req.actor.name }); bounce(res, '/stock/sales', 'ok', `Undone. Put back ${n} stock adjustments.`); }
+    catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
   });
 
   // ----- Counts and audits -----

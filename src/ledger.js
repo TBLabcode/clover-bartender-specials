@@ -120,7 +120,25 @@ CREATE TABLE IF NOT EXISTS sales_imports (
   range_end TEXT NOT NULL,
   file_hash TEXT,
   imported_by TEXT,
-  imported_at INTEGER NOT NULL
+  imported_at INTEGER NOT NULL,
+  voided_at INTEGER,
+  voided_by TEXT
+);
+
+-- What each import said was sold. applied: 0 = waiting for a product link,
+-- 1 = depleted stock, 2 = ignored (not an inventory item).
+CREATE TABLE IF NOT EXISTS sales_import_lines (
+  id INTEGER PRIMARY KEY,
+  import_id INTEGER NOT NULL REFERENCES sales_imports(id),
+  toast_item_name TEXT NOT NULL,
+  qty REAL NOT NULL,
+  applied INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sales_import_lines_idx ON sales_import_lines(import_id);
+
+-- Menu items that never use stock (food, retail, soda...), so sales imports stop asking.
+CREATE TABLE IF NOT EXISTS pos_ignored (
+  toast_item_name TEXT PRIMARY KEY COLLATE NOCASE
 );
 `;
 
@@ -397,12 +415,129 @@ function makeLedger(db) {
     return { added, skipped };
   }
 
+  // ---------- sales import (Toast Product Mix) ----------
+  const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`));
+  const endOfDay = (d) => new Date(`${d}T23:59:00`).getTime();
+  const dayOf = (ms) => { const d = new Date(ms); const z = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`; };
+
+  function lastFinalizedCount() {
+    return db.prepare("SELECT * FROM counts WHERE status = 'finalized' ORDER BY finalized_at DESC LIMIT 1").get() || null;
+  }
+
+  // Depletes stock for every line that has a product link. rows: [{ name, qty }]
+  // (qty = number sold in the whole range). Unmapped items are kept as pending
+  // lines so they can be linked later without re-uploading.
+  function importSales({ rows, rangeStart, rangeEnd, fileHash = null, user = null, source = 'csv', allowBeforeCount = false }) {
+    if (!isDate(rangeStart) || !isDate(rangeEnd)) throw new Error('Enter the first and last day the report covers.');
+    if (rangeStart > rangeEnd) throw new Error('The first day must be on or before the last day.');
+    if (rangeEnd > dayOf(now())) throw new Error('The report cannot end in the future.');
+    const tx = db.transaction(() => {
+      if (fileHash && db.prepare('SELECT 1 FROM sales_imports WHERE file_hash = ? AND voided_at IS NULL').get(fileHash)) {
+        throw new Error('This exact file was already imported.');
+      }
+      const clash = db.prepare(`SELECT * FROM sales_imports WHERE voided_at IS NULL AND range_start <= ? AND range_end >= ?`).get(rangeEnd, rangeStart);
+      if (clash) throw new Error(`Those dates overlap an earlier import (${clash.range_start} to ${clash.range_end}). Undo that import first, or pick dates that do not overlap, so nothing is counted twice.`);
+      const last = lastFinalizedCount();
+      if (last && !allowBeforeCount && rangeStart <= dayOf(last.finalized_at)) {
+        throw new Error(`The last count was finalized on ${dayOf(last.finalized_at)}, and it already reflects earlier sales. Start the report the day after, or tick the box to include that day anyway.`);
+      }
+      // One total per menu item name (the same item can appear under several menus).
+      const totals = new Map();
+      for (const r of rows) {
+        const name = String(r.name || '').trim(); const qty = Number(r.qty);
+        if (!name || !Number.isFinite(qty) || qty === 0) continue;
+        const key = name.toLowerCase();
+        const t = totals.get(key) || { name, qty: 0 };
+        t.qty += qty; totals.set(key, t);
+      }
+      const importId = db.prepare(`INSERT INTO sales_imports (source, range_start, range_end, file_hash, imported_by, imported_at)
+        VALUES (?,?,?,?,?,?)`).run(source, rangeStart, rangeEnd, fileHash, user, now()).lastInsertRowid;
+      const ts = endOfDay(rangeEnd);
+      let matched = 0; let ignored = 0; const unmatched = [];
+      for (const t of totals.values()) {
+        const lineId = db.prepare('INSERT INTO sales_import_lines (import_id, toast_item_name, qty) VALUES (?,?,?)').run(importId, t.name, t.qty).lastInsertRowid;
+        if (db.prepare('SELECT 1 FROM pos_ignored WHERE toast_item_name = ?').get(t.name)) {
+          db.prepare('UPDATE sales_import_lines SET applied = 2 WHERE id = ?').run(lineId); ignored++; continue;
+        }
+        const item = db.prepare('SELECT * FROM pos_items WHERE toast_item_name = ?').get(t.name);
+        if (!item) { unmatched.push({ name: t.name, qty: t.qty }); continue; }
+        applyLine(lineId, item, t.qty, importId, ts, user);
+        matched++;
+      }
+      return { importId, matched, ignored, unmatched, total: totals.size };
+    });
+    return tx();
+  }
+
+  function applyLine(lineId, item, qty, importId, ts, user) {
+    recordMovement({ productId: item.product_id, qty: -(qty * item.servings_per_sale), type: 'sale', refType: 'sales_import', refId: importId,
+      note: `${qty} x ${item.toast_item_name}`, user, ts });
+    db.prepare('UPDATE sales_import_lines SET applied = 1 WHERE id = ?').run(lineId);
+    if (qty > 0) db.prepare('UPDATE pos_items SET last_sold_at = MAX(COALESCE(last_sold_at, 0), ?) WHERE id = ?').run(ts, item.id);
+  }
+
+  // After the owner links or ignores items, deplete stock for the lines that were waiting.
+  function applyPendingSales({ user = null } = {}) {
+    const tx = db.transaction(() => {
+      const pending = db.prepare(`SELECT l.*, i.range_end FROM sales_import_lines l JOIN sales_imports i ON i.id = l.import_id
+        WHERE l.applied = 0 AND i.voided_at IS NULL`).all();
+      let applied = 0;
+      for (const l of pending) {
+        if (db.prepare('SELECT 1 FROM pos_ignored WHERE toast_item_name = ?').get(l.toast_item_name)) {
+          db.prepare('UPDATE sales_import_lines SET applied = 2 WHERE id = ?').run(l.id); continue;
+        }
+        const item = db.prepare('SELECT * FROM pos_items WHERE toast_item_name = ?').get(l.toast_item_name);
+        if (!item) continue;
+        applyLine(l.id, item, l.qty, l.import_id, endOfDay(l.range_end), user);
+        applied++;
+      }
+      return applied;
+    });
+    return tx();
+  }
+
+  const pendingSales = () => db.prepare(`SELECT l.toast_item_name AS name, SUM(l.qty) AS qty, COUNT(*) AS imports
+    FROM sales_import_lines l JOIN sales_imports i ON i.id = l.import_id
+    WHERE l.applied = 0 AND i.voided_at IS NULL GROUP BY lower(l.toast_item_name) ORDER BY qty DESC`).all();
+
+  function ignorePosItem(name) {
+    const n = String(name || '').trim();
+    if (!n) throw new Error('Missing item name.');
+    db.prepare('INSERT OR IGNORE INTO pos_ignored (toast_item_name) VALUES (?)').run(n);
+  }
+
+  // Reverses an import with opposite movements (the history stays visible).
+  function undoSalesImport(importId, { user = null } = {}) {
+    const tx = db.transaction(() => {
+      const imp = db.prepare('SELECT * FROM sales_imports WHERE id = ?').get(importId);
+      if (!imp) throw new Error('Unknown import.');
+      if (imp.voided_at) throw new Error('That import was already undone.');
+      const moves = db.prepare("SELECT * FROM movements WHERE ref_type = 'sales_import' AND ref_id = ?").all(importId);
+      for (const m of moves) {
+        recordMovement({ productId: m.product_id, qty: -m.qty, type: 'correction', refType: 'sales_import_undo', refId: importId,
+          note: `Undo: ${m.note || ''}`, user });
+      }
+      db.prepare('UPDATE sales_imports SET voided_at = ?, voided_by = ? WHERE id = ?').run(now(), user, importId);
+      return moves.length;
+    });
+    return tx();
+  }
+
+  const listSalesImports = (limit = 30) => db.prepare(`SELECT i.*,
+      (SELECT COUNT(*) FROM sales_import_lines l WHERE l.import_id = i.id AND l.applied = 1) AS matched,
+      (SELECT COUNT(*) FROM sales_import_lines l WHERE l.import_id = i.id AND l.applied = 0) AS pending,
+      (SELECT COALESCE(SUM(qty),0) FROM sales_import_lines l WHERE l.import_id = i.id) AS units
+    FROM sales_imports i ORDER BY i.id DESC LIMIT ?`).all(limit);
+
+  const lastSalesImport = () => db.prepare('SELECT * FROM sales_imports WHERE voided_at IS NULL ORDER BY range_end DESC LIMIT 1').get() || null;
+
   return {
     db, close: () => db.close(),
     upsertVendor, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
     mapPosItem, listPosItems, unmapPosItem,
+    importSales, applyPendingSales, pendingSales, ignorePosItem, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
     receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
   };
