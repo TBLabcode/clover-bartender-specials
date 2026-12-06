@@ -21,6 +21,11 @@ const POS_ENABLED = clover.enabled !== false;
 // put it back. Off unless SPECIALS_MODE=manual, so other venues are unaffected.
 const SPECIALS_MANUAL = !POS_ENABLED && (process.env.SPECIALS_MODE || '').toLowerCase() === 'manual';
 const SPECIALS_ENABLED = POS_ENABLED || SPECIALS_MANUAL;
+// Local stock ledger (src/ledger.js) for a venue whose POS has no inventory of
+// its own. Off unless INVENTORY_MODE=ledger, so Last Resort (Clover) is unaffected.
+const LEDGER_ENABLED = (process.env.INVENTORY_MODE || '').toLowerCase() === 'ledger';
+// Which manager permissions make sense at this venue.
+const permissionAvailable = (key) => (key === 'inventory' ? (POS_ENABLED || LEDGER_ENABLED) : key === 'audit' ? LEDGER_ENABLED : true);
 const sms = require('./src/sms');
 const db = require('./src/db');
 const scheduler = require('./src/scheduler');
@@ -311,6 +316,7 @@ function dollarsToCents(dollarsStr) {
 // need a full-width button.
 const OWNER_NAV_LINKS = [
   ...(POS_ENABLED ? [{ key: 'inventory', href: '/inventory/new', label: 'Inventory' }] : []),
+  ...(LEDGER_ENABLED ? [{ key: 'stock', href: '/stock', label: 'Stock & Inventory' }] : []),
   { key: 'bartenders', href: '/admin/bartenders', label: 'Add/Delete Bartenders' },
   { key: 'schedule', href: '/admin/schedule', label: 'Change Bartender Schedule' },
   { key: 'calendar', href: '/admin/calendar', label: "Who's Working When" },
@@ -440,12 +446,12 @@ function requireManagerPermission(permissionKey) {
     const ownerSession = ownerToken && db.findOwnerSessionByToken(ownerToken);
     if (ownerSession && Date.now() - ownerSession.createdAt <= auth.SESSION_TTL_MS) {
       if (ownerSession.ownerId === 'master') {
-        req.actor = { name: 'Master passcode', isOwner: true };
+        req.actor = { name: 'Master passcode', isOwner: true, permissions: null };
         return next();
       }
       const owner = db.getOwners().find((o) => o.id === ownerSession.ownerId);
       if (owner) {
-        req.actor = { name: owner.name, isOwner: true };
+        req.actor = { name: owner.name, isOwner: true, permissions: null };
         return next();
       }
     }
@@ -455,7 +461,7 @@ function requireManagerPermission(permissionKey) {
     if (bartenderSession && Date.now() - bartenderSession.createdAt <= auth.SESSION_TTL_MS) {
       const bartender = db.getBartenders().find((b) => b.id === bartenderSession.bartenderId);
       if (bartender && db.bartenderManagerPermissions(bartender)[permissionKey]) {
-        req.actor = { name: bartender.name, isOwner: false };
+        req.actor = { name: bartender.name, isOwner: false, permissions: db.bartenderManagerPermissions(bartender) };
         return next();
       }
     }
@@ -597,6 +603,8 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         <a href="/calendar" class="menu-link">Calendar</a>
         <a href="/shifts" class="menu-link">Get Shift Covered</a>
         ${POS_ENABLED && perms.inventory ? '<a href="/inventory/new" class="menu-link">Upload Inventory</a>' : ''}
+        ${LEDGER_ENABLED && perms.inventory ? '<a href="/stock" class="menu-link">Stock &amp; Inventory</a>' : ''}
+        ${LEDGER_ENABLED && perms.audit ? '<a href="/stock/count" class="menu-link">Count / Audit</a>' : ''}
         ${perms.bartenders ? '<a href="/admin/bartenders" class="menu-link">Add/Delete Bartenders</a>' : ''}
         ${perms.schedule ? '<a href="/admin/schedule" class="menu-link">Change Schedule</a>' : ''}
       </div>
@@ -1590,7 +1598,7 @@ app.post('/admin/login', loginLimiter, (req, res) => {
   const token = auth.newToken();
   db.addOwnerSession({ token, ownerId: owner.id, createdAt: Date.now() });
   auth.setCookie(res, auth.ADMIN_COOKIE, token, auth.SESSION_TTL_MS);
-  res.redirect(POS_ENABLED ? '/inventory/new?login=1' : '/admin/bartenders?login=1');
+  res.redirect(POS_ENABLED ? '/inventory/new?login=1' : LEDGER_ENABLED ? '/stock?login=1' : '/admin/bartenders?login=1');
 });
 
 // --- Master passcode — bootstraps the first owner account, and works as a
@@ -1733,6 +1741,7 @@ const MANAGER_PERMISSION_LABELS = {
   inventory: 'Inventory',
   bartenders: 'Add/Delete Bartenders',
   schedule: 'Modify Schedule',
+  audit: 'Stock Counts & Audits',
 };
 
 // disabled is set on initial render for a non-manager row/the add-bartender
@@ -1741,7 +1750,7 @@ const MANAGER_PERMISSION_LABELS = {
 // script below flips `disabled` back off client-side the moment the toggle
 // is checked.
 function managerPermissionCheckboxesHtml(permissions, disabled) {
-  return db.MANAGER_PERMISSION_KEYS.filter((key) => POS_ENABLED || key !== 'inventory').map(
+  return db.MANAGER_PERMISSION_KEYS.filter(permissionAvailable).map(
     (key) => `
       <label class="permission-checkbox">
         <input type="checkbox" name="${key}" value="1" ${permissions[key] ? 'checked' : ''} ${disabled ? 'disabled' : ''} />
@@ -1786,7 +1795,7 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
   const rows = db.getBartenders()
     .map((b) => {
       const permissions = db.bartenderManagerPermissions(b);
-      const grantedLabels = db.MANAGER_PERMISSION_KEYS.filter((key) => permissions[key] && (POS_ENABLED || key !== 'inventory')).map((key) => MANAGER_PERMISSION_LABELS[key]);
+      const grantedLabels = db.MANAGER_PERMISSION_KEYS.filter((key) => permissions[key] && permissionAvailable(key)).map((key) => MANAGER_PERMISSION_LABELS[key]);
       const isManager = grantedLabels.length > 0;
       return `
         <li class="bartender-row">
@@ -1916,6 +1925,7 @@ app.post('/admin/bartenders', requireManagerPermission('bartenders'), (req, res)
       inventory: !!req.body.inventory,
       bartenders: !!req.body.bartenders,
       schedule: !!req.body.schedule,
+      audit: !!req.body.audit,
     },
     fillIn: !!req.body.fillIn,
     // Owner reads the current script live when adding them, so no /consent gate needed.
@@ -1931,6 +1941,7 @@ app.post('/admin/bartenders/:id/permissions', requireManagerPermission('bartende
     inventory: !!req.body.inventory,
     bartenders: !!req.body.bartenders,
     schedule: !!req.body.schedule,
+    audit: !!req.body.audit,
   });
   res.redirect('/admin/bartenders');
 });
@@ -2811,6 +2822,14 @@ function startCoverageEscalation() {
   const tick = () => runCoverageEscalation().catch((err) => console.error('Coverage escalation failed:', err.message));
   tick();
   setInterval(tick, COVERAGE_CHECK_INTERVAL_MS);
+}
+
+if (LEDGER_ENABLED) {
+  require('./src/stock-routes').mount(app, {
+    ledger: require('./src/ledger').open(),
+    requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage,
+  });
+  console.log('INVENTORY_MODE=ledger: local stock ledger is on at /stock.');
 }
 
 const PORT = process.env.PORT || 3000;

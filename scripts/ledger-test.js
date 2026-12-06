@@ -1,7 +1,9 @@
 const assert = require('assert');
 const ledger = require(require('path').join(__dirname, '..', 'src', 'ledger')).open(':memory:');
 const v = ledger.upsertVendor({ name: 'Atlantic Distributing', orderMethod: 'portal', orderDay: 'monday' });
-const vodka = ledger.addProduct({ name: 'Well Vodka 1L', category: 'liquor', servingsPerUnit: 22, costCentsPerUnit: 1100, vendorId: v, toastItemName: 'Well Vodka', servingsPerSale: 1 });
+const vodka = ledger.addProduct({ name: 'Well Vodka 1L', category: 'liquor', servingsPerUnit: 22, costCentsPerUnit: 1100, vendorId: v });
+ledger.mapPosItem('Well Vodka', vodka, 1); ledger.mapPosItem('well vodka', vodka, 1);
+assert.strictEqual(ledger.listPosItems().length, 1, 'POS item names are case-insensitive unique');
 const keg = ledger.addProduct({ name: 'IPA Half Barrel', category: 'draft', servingsPerUnit: 124, costCentsPerUnit: 18000 });
 const can = ledger.addProduct({ name: 'Bud Light can', category: 'beer', servingsPerUnit: 1, unitsPerCase: 24, costCentsPerUnit: 100 });
 assert.throws(() => ledger.addProduct({ name: 'well vodka 1l' }), /already a product/);

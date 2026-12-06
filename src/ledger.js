@@ -41,12 +41,20 @@ CREATE TABLE IF NOT EXISTS products (
   cost_cents_per_unit INTEGER,                   -- latest known cost of one unit
   par_servings REAL,                             -- weekly target stock, in servings
   vendor_id INTEGER REFERENCES vendors(id),
-  toast_item_name TEXT,                          -- the POS item sold from this product (sales mapping)
-  servings_per_sale REAL NOT NULL DEFAULT 1,     -- servings one POS sale removes
   archived_at INTEGER,
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS products_name_idx ON products(lower(name)) WHERE archived_at IS NULL;
+
+-- Each POS menu item and the product it depletes. Several POS items can drain
+-- one product (a single and a double of the same vodka), each with its own size.
+CREATE TABLE IF NOT EXISTS pos_items (
+  id INTEGER PRIMARY KEY,
+  toast_item_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  servings_per_sale REAL NOT NULL DEFAULT 1,
+  last_sold_at INTEGER
+);
 
 -- invoice code / printed name -> product, so a vendor's abbreviations are learned once
 CREATE TABLE IF NOT EXISTS product_aliases (
@@ -140,6 +148,10 @@ function makeLedger(db) {
     return db.prepare('INSERT INTO vendors (name, order_method, order_day, minimum_cents, notes) VALUES (?,?,?,?,?)')
       .run(name, orderMethod, orderDay, minimumCents, notes).lastInsertRowid;
   }
+  function ensureVendor(name) {
+    const existing = db.prepare('SELECT id FROM vendors WHERE name = ?').get(name);
+    return existing ? existing.id : db.prepare('INSERT INTO vendors (name) VALUES (?)').run(name).lastInsertRowid;
+  }
   const listVendors = () => db.prepare('SELECT * FROM vendors ORDER BY name').all();
 
   // ---------- products ----------
@@ -151,11 +163,11 @@ function makeLedger(db) {
     try {
       return db.prepare(`INSERT INTO products
         (name, category, unit_label, servings_per_unit, units_per_case, size_ml, cost_cents_per_unit,
-         par_servings, vendor_id, toast_item_name, servings_per_sale, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+         par_servings, vendor_id, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
         String(p.name).trim(), category, p.unitLabel || (category === 'draft' ? 'keg' : 'bottle'), spu,
         p.unitsPerCase ?? null, p.sizeMl ?? null, p.costCentsPerUnit ?? null, p.parServings ?? null,
-        p.vendorId ?? null, p.toastItemName || null, Number(p.servingsPerSale ?? 1), now()
+        p.vendorId ?? null, now()
       ).lastInsertRowid;
     } catch (err) {
       if (/UNIQUE/.test(err.message)) throw new Error(`"${p.name}" is already a product.`);
@@ -167,8 +179,7 @@ function makeLedger(db) {
     const map = {
       name: 'name', category: 'category', unitLabel: 'unit_label', servingsPerUnit: 'servings_per_unit',
       unitsPerCase: 'units_per_case', sizeMl: 'size_ml', costCentsPerUnit: 'cost_cents_per_unit',
-      parServings: 'par_servings', vendorId: 'vendor_id', toastItemName: 'toast_item_name',
-      servingsPerSale: 'servings_per_sale',
+      parServings: 'par_servings', vendorId: 'vendor_id',
     };
     const sets = []; const vals = [];
     for (const [k, col] of Object.entries(map)) {
@@ -218,6 +229,9 @@ function makeLedger(db) {
       }
       const summary = [];
       for (const line of lines) {
+        // A brand-new product is created inside this same transaction, so a
+        // rejected invoice (duplicate, bad quantity) never leaves stray products.
+        if (line.newProduct) line.productId = addProduct(line.newProduct);
         const product = getProduct(line.productId);
         if (!product) throw new Error(`Unknown product ${line.productId}.`);
         const units = Number(line.units);
@@ -230,12 +244,28 @@ function makeLedger(db) {
         if (line.unitCostCents != null) {
           db.prepare('UPDATE products SET cost_cents_per_unit = ? WHERE id = ?').run(line.unitCostCents, product.id);
         }
-        summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id) });
+        summary.push({ productId: product.id, name: product.name, units, stock: stockOf(product.id), created: !!line.newProduct });
       }
       return { invoiceId, summary };
     });
     return tx();
   }
+
+  // ---------- POS item mapping ----------
+  function mapPosItem(toastItemName, productId, servingsPerSale = 1) {
+    const name = String(toastItemName || '').trim();
+    if (!name) throw new Error('A POS item needs a name.');
+    if (!(Number(servingsPerSale) > 0)) throw new Error('Servings per sale must be greater than zero.');
+    db.prepare(`INSERT INTO pos_items (toast_item_name, product_id, servings_per_sale) VALUES (?,?,?)
+      ON CONFLICT(toast_item_name) DO UPDATE SET product_id = excluded.product_id, servings_per_sale = excluded.servings_per_sale`)
+      .run(name, productId, Number(servingsPerSale));
+  }
+  const listPosItems = () => db.prepare(`SELECT pi.*, p.name AS product_name FROM pos_items pi
+    JOIN products p ON p.id = pi.product_id ORDER BY lower(pi.toast_item_name)`).all();
+  const unmapPosItem = (id) => db.prepare('DELETE FROM pos_items WHERE id = ?').run(id);
+
+  const listInvoices = (limit = 50) => db.prepare('SELECT * FROM invoices ORDER BY id DESC LIMIT ?').all(limit);
+  const getInvoice = (id) => db.prepare('SELECT * FROM invoices WHERE id = ?').get(id) || null;
 
   // ---------- aliases (learn a vendor's abbreviations) ----------
   function rememberAlias({ productId, vendorName = null, alias }) {
@@ -276,6 +306,12 @@ function makeLedger(db) {
     db.prepare(`INSERT INTO count_lines (count_id, product_id, counted_servings) VALUES (?,?,?)
       ON CONFLICT(count_id, product_id) DO UPDATE SET counted_servings = excluded.counted_servings`)
       .run(countId, productId, round(units * product.servings_per_unit));
+  }
+
+  function clearCountLine(countId, productId) {
+    const count = db.prepare('SELECT status FROM counts WHERE id = ?').get(countId);
+    if (!count || count.status !== 'open') throw new Error('That count is not open.');
+    db.prepare('DELETE FROM count_lines WHERE count_id = ? AND product_id = ?').run(countId, productId);
   }
 
   function getCount(countId) {
@@ -349,8 +385,8 @@ function makeLedger(db) {
             name: r.name, category: r.category, unitLabel: r.unitLabel,
             servingsPerUnit: r.servingsPerUnit, unitsPerCase: r.unitsPerCase,
             costCentsPerUnit: r.costCentsPerUnit, parServings: r.parServings,
-            toastItemName: r.toastItemName, servingsPerSale: r.servingsPerSale,
           });
+          if (r.toastItemName) mapPosItem(r.toastItemName, id, r.servingsPerSale ?? 1);
           added.push({ id, name: r.name });
         } catch (err) {
           skipped.push({ name: r.name, reason: err.message });
@@ -363,11 +399,12 @@ function makeLedger(db) {
 
   return {
     db, close: () => db.close(),
-    upsertVendor, listVendors,
+    upsertVendor, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
-    receiveInvoice, rememberAlias, findByAlias,
-    startCount, saveCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
+    mapPosItem, listPosItems, unmapPosItem,
+    receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
+    startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
   };
 }
 

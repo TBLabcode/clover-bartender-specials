@@ -30,11 +30,25 @@ const MOCK_LINES = [
 //   count         - TOTAL individual bottles/units received. When the receipt shows a case
 //                   quantity and a units-per-case count, this MUST be caseCount * unitsPerCase,
 //                   not the raw case number.
-async function extractReceiptLines(imageBuffer, mimeType) {
+async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
   if (DRY_RUN) {
     console.log('[DRY RUN] Would send receipt photo to Claude for extraction');
-    return MOCK_LINES;
+    if (!opts.ledger) return MOCK_LINES;
+    return MOCK_LINES.map((l, i) => ({ ...l, lineTotal: i === 0 ? 168.0 : 28.8, invoiceNumber: 'MOCK-1001', invoiceDate: '2026-12-07', vendor: 'Mock Distributing' }))
+      .concat([{ name: 'GUINNESS DRAUGHT 1/2 BBL KEG', displayName: 'Guinness Draught', code: '', sizeMl: null, rawSize: '1/2 barrel keg', caseCount: null, unitsPerCase: null, count: 1, kegSize: 'half barrel', lineTotal: 195.0, invoiceNumber: 'MOCK-1001', invoiceDate: '2026-12-07', vendor: 'Mock Distributing' }]);
   }
+  // Venues that track stock in the app's own ledger (no POS inventory) also
+  // want kegs, the price paid per line, and the invoice header. Last Resort
+  // (Clover) doesn't pass opts.ledger, so its prompt and results are unchanged.
+  const ledgerNote = opts.ledger
+    ? '\n\nEXTRA RULES FOR THIS VENUE (these override the skip rules above): DO include draft/keg ' +
+      'lines as countable products: set "count" to the number of kegs received and "kegSize" to one of ' +
+      '"half barrel", "quarter barrel", "sixtel", "other" (leave out deposit and rental lines). ' +
+      'Also add to EVERY line object: "lineTotal" (the extended price billed for that line in dollars, ' +
+      'a number, or null), "invoiceNumber" (the invoice/ticket number printed on the document, or ""), ' +
+      '"invoiceDate" (yyyy-mm-dd, or ""), and "vendor" (the distributor/seller name at the top, or ""). ' +
+      'Repeat the same invoiceNumber, invoiceDate and vendor on every line.'
+    : '';
 
   const response = await axios.post(
     'https://api.anthropic.com/v1/messages',
@@ -106,8 +120,9 @@ async function extractReceiptLines(imageBuffer, mimeType) {
                 'number. If the invoice already states an individual unit/bottle quantity directly with no ' +
                 'case structure at all, use that instead and leave caseCount/unitsPerCase null.\n\n' +
                 'Respond with ONLY a JSON array, no other text, in this exact shape: ' +
+                '(extra fields from the venue rules, if any, are added to each object) ' +
                 '[{"name": "...", "displayName": "...", "code": "...", "sizeMl": 750, "rawSize": "", ' +
-                '"caseCount": null, "unitsPerCase": null, "count": 6}]',
+                '"caseCount": null, "unitsPerCase": null, "count": 6}]' + ledgerNote,
             },
           ],
         },

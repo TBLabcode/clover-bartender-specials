@@ -196,7 +196,7 @@ function normalizeAllBartenderPhones() {
 // get whichever owner-only admin screens their permissions grant. No
 // separate account type/table, so granting or revoking access doesn't touch
 // a bartender's passcode or history.
-const MANAGER_PERMISSION_KEYS = ['inventory', 'bartenders', 'schedule'];
+const MANAGER_PERMISSION_KEYS = ['inventory', 'bartenders', 'schedule', 'audit'];
 
 function setBartenderManagerPermissions(id, permissions) {
   const data = readDb();
@@ -206,6 +206,7 @@ function setBartenderManagerPermissions(id, permissions) {
     inventory: !!permissions.inventory,
     bartenders: !!permissions.bartenders,
     schedule: !!permissions.schedule,
+    audit: !!permissions.audit,
   };
   writeDb(data);
   return bartender;
@@ -217,8 +218,8 @@ function setBartenderManagerPermissions(id, permissions) {
 // existed) only ever got inventory access, so treat that record the same way.
 function bartenderManagerPermissions(bartender) {
   if (bartender.managerPermissions) return bartender.managerPermissions;
-  if (bartender.isManager) return { inventory: true, bartenders: false, schedule: false };
-  return { inventory: false, bartenders: false, schedule: false };
+  if (bartender.isManager) return { inventory: true, bartenders: false, schedule: false, audit: false };
+  return { inventory: false, bartenders: false, schedule: false, audit: false };
 }
 
 // True if this bartender has been granted at least one manager permission —
