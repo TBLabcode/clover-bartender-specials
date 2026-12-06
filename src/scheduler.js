@@ -94,10 +94,17 @@ async function expireStalePendingRequests() {
 // `amount`, but percentage discounts (e.g. "Jamie 50%", "Waste/Promo" 100%)
 // carry only `percentage` — applied to the order's line-item subtotal, so
 // price it from the line items. Stacked percentages compound on what's left.
+// Line items that count as sales. Clover flags things like gift-card sales as
+// isRevenue:false and leaves them out of gross/net sales (the cash or card
+// is still collected, it just isn't a sale yet) — so must we, or the report
+// runs high by the face value of every gift card sold.
+function revenueLineItems(order) {
+  return ((order.lineItems && order.lineItems.elements) || []).filter((li) => li.isRevenue !== false);
+}
+
 function orderDiscountCents(order) {
   const discounts = (order.discounts && order.discounts.elements) || [];
-  const lineItems = (order.lineItems && order.lineItems.elements) || [];
-  let remaining = lineItems.reduce((sum, li) => sum + (li.price || 0), 0);
+  let remaining = revenueLineItems(order).reduce((sum, li) => sum + (li.price || 0), 0);
   let total = 0;
   for (const d of discounts) {
     let cents = 0;
@@ -136,21 +143,24 @@ function sumPayouts(cashEvents) {
 }
 
 // --- Daily report job: the last finished 9am-9am business day, texted out ---
+// Gross sales (revenue item prices before discounts and tax — Clover's own
+// definition) and total discounts for a set of orders.
+function summarizeOrders(orders) {
+  let grossSales = 0;
+  let totalDiscounts = 0;
+  for (const order of orders) {
+    grossSales += revenueLineItems(order).reduce((sum, li) => sum + (li.price || 0), 0);
+    totalDiscounts += orderDiscountCents(order);
+  }
+  return { grossSales, totalDiscounts };
+}
+
 async function sendDailyReport() {
   const [startMs, endMs] = getReportRange();
   const orders = await clover.getOrdersBetween(startMs, endMs);
 
-  // Gross sales = item prices before discounts and tax (Clover's own
-  // definition), from each order's line items. The report shows NET sales
-  // (gross minus discounts, still before tax).
-  let grossSales = 0;
-  let totalDiscounts = 0;
-
-  for (const order of orders) {
-    const lineItems = (order.lineItems && order.lineItems.elements) || [];
-    grossSales += lineItems.reduce((sum, li) => sum + (li.price || 0), 0);
-    totalDiscounts += orderDiscountCents(order);
-  }
+  // The report shows NET sales (gross minus discounts, still before tax).
+  const { grossSales, totalDiscounts } = summarizeOrders(orders);
 
   const netSales = grossSales - totalDiscounts;
   const dateLabel = reportRangeLabel(startMs, endMs);
@@ -213,4 +223,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders };
