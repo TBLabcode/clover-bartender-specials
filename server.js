@@ -231,9 +231,26 @@ const upload = multer({
   }),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    cb(null, file.mimetype === 'image/jpeg' || file.mimetype === 'image/png');
+    const ok = file.mimetype === 'image/jpeg' || file.mimetype === 'image/png';
+    if (!ok) req.rejectedPhotos = (req.rejectedPhotos || 0) + 1;
+    cb(null, ok);
   },
 });
+
+// Social posts take up to SOCIAL_MAX_PHOTOS photos (Instagram's carousel limit
+// is 10). The form field is "photos"; "photo" is accepted too so a page left
+// open from before this change still posts.
+const SOCIAL_MAX_PHOTOS = 10;
+function socialUploadMiddleware(req, res, next) {
+  upload.fields([{ name: 'photos', maxCount: SOCIAL_MAX_PHOTOS }, { name: 'photo', maxCount: 1 }])(req, res, (err) => {
+    if (!err) return next();
+    console.error('Social upload rejected:', err.code || err.message);
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? 'One of those photos is too large (15 MB max each).'
+      : (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') ? `You can post up to ${SOCIAL_MAX_PHOTOS} photos at a time.`
+      : "Couldn't upload those photos — try again.";
+    res.redirect('/social/new?error=' + encodeURIComponent(msg));
+  });
+}
 
 // Receipt photos get their own upload handler (separate from the one above,
 // which also feeds Facebook/Instagram posts and must stay JPEG/PNG). Phones
@@ -820,7 +837,7 @@ app.post('/specials/new', requireBartenderAuth, requireCurrentConsent, async (re
   }
 });
 
-// --- GET /social/new — bartender posts a photo to Facebook + Instagram ---
+// --- GET /social/new — bartender posts photo(s) to Facebook + Instagram ---
 app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -828,19 +845,20 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
-      <title>Post a Photo</title>
+      <title>Post Photos</title>
       <link rel="stylesheet" href="/style.css" />
     </head>
     <body>
       <div class="card">
-        <h1>Post a photo</h1>
+        <h1>Post photos</h1>
         <p class="subtitle">
           Signed in as ${req.bartender.name} · <a href="/menu">Menu</a>
         </p>
         ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
         <form method="POST" action="/social/new" enctype="multipart/form-data" id="social-form">
-          <label for="photo">Photo</label>
-          <input type="file" id="photo" name="photo" accept="image/jpeg,image/png" required />
+          <label for="photos">Photos (up to 10)</label>
+          <input type="file" id="photos" name="photos" accept="image/jpeg,image/png" multiple required />
+          <p class="subtitle" id="photo-count" hidden></p>
 
           <label for="caption">Caption</label>
           <textarea id="caption" name="caption" rows="4" required></textarea>
@@ -863,6 +881,19 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
           var button = document.getElementById('social-submit');
           var overlay = document.getElementById('posting-overlay');
           var sending = false;
+          var picker = document.getElementById('photos');
+          var countNote = document.getElementById('photo-count');
+          picker.addEventListener('change', function () {
+            var n = picker.files.length;
+            if (n > 10) {
+              countNote.textContent = 'You picked ' + n + ' photos. The limit is 10 per post.';
+              countNote.hidden = false;
+              picker.value = '';
+              return;
+            }
+            countNote.textContent = n > 1 ? n + ' photos selected. They will post as one multi-photo post.' : '';
+            countNote.hidden = n <= 1;
+          });
           form.addEventListener('submit', function (e) {
             if (sending) { e.preventDefault(); return; }
             sending = true;
@@ -897,14 +928,20 @@ setInterval(() => {
 }, 10 * 60 * 1000).unref();
 
 // --- POST /social/new — upload the photo, post it, then clean up the file ---
-app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.single('photo'), async (req, res) => {
+app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploadMiddleware, async (req, res) => {
   const caption = (req.body.caption || '').trim();
+  const files = [...((req.files && req.files.photos) || []), ...((req.files && req.files.photo) || [])];
+  const removeFiles = () => files.forEach((f) => fs.unlink(f.path, () => {}));
 
-  if (!req.file) {
+  if (!files.length) {
     return res.redirect('/social/new?error=' + encodeURIComponent('Please attach a JPEG or PNG photo.'));
   }
+  if (req.rejectedPhotos) {
+    removeFiles();
+    return res.redirect('/social/new?error=' + encodeURIComponent('Photos must be JPEG or PNG. Nothing was posted.'));
+  }
   if (!caption) {
-    fs.unlink(req.file.path, () => {});
+    removeFiles();
     return res.redirect('/social/new?error=' + encodeURIComponent('A caption is required.'));
   }
 
@@ -913,16 +950,16 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.sing
   const dupKey = `${req.bartender.id}|${caption}`;
   const lastAt = recentSocialPosts.get(dupKey);
   if (lastAt && Date.now() - lastAt < SOCIAL_DUPLICATE_WINDOW_MS) {
-    fs.unlink(req.file.path, () => {});
+    removeFiles();
     return res.redirect('/social/new?error=' + encodeURIComponent('That post was already sent a moment ago, so it was not posted again. Check Facebook and Instagram.'));
   }
   recentSocialPosts.set(dupKey, Date.now());
 
-  const imageUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
+  const imageUrls = files.map((f) => `${req.protocol}://${req.get('host')}/uploads/${f.filename}`);
 
   try {
-    const result = await social.postPhoto(imageUrl, caption);
-    fs.unlink(req.file.path, () => {});
+    const result = await social.postPhotos(imageUrls, caption);
+    removeFiles();
 
     const lines = [
       `Facebook: ${result.facebook.success ? 'posted' : `failed — ${result.facebook.error}`}`,
@@ -948,7 +985,7 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, upload.sing
       </html>
     `);
   } catch (err) {
-    fs.unlink(req.file.path, () => {});
+    removeFiles();
     res.status(500).send(`Something went wrong: ${err.message}`);
   }
 });
