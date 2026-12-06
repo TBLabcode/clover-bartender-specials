@@ -135,6 +135,18 @@ CREATE TABLE IF NOT EXISTS order_lines (
   unit_cost_cents INTEGER
 );
 
+-- "Nothing has sold in 90 days: archive it?" questions sent to the owners.
+CREATE TABLE IF NOT EXISTS idle_requests (
+  id INTEGER PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  status TEXT NOT NULL DEFAULT 'pending',        -- pending | archived | kept | expired
+  idle_days INTEGER,
+  asked_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  resolved_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idle_requests_product_idx ON idle_requests(product_id, status);
+
 CREATE TABLE IF NOT EXISTS sales_imports (
   id INTEGER PRIMARY KEY,
   source TEXT NOT NULL,                          -- csv | api
@@ -503,7 +515,7 @@ function makeLedger(db) {
       const importId = db.prepare(`INSERT INTO sales_imports (source, range_start, range_end, file_hash, imported_by, imported_at)
         VALUES (?,?,?,?,?,?)`).run(source, rangeStart, rangeEnd, fileHash, user, now()).lastInsertRowid;
       const ts = endOfDay(rangeEnd);
-      let matched = 0; let ignored = 0; const unmatched = [];
+      let matched = 0; let ignored = 0; const unmatched = []; revived.clear();
       for (const t of totals.values()) {
         const lineId = db.prepare('INSERT INTO sales_import_lines (import_id, toast_item_name, qty) VALUES (?,?,?)').run(importId, t.name, t.qty).lastInsertRowid;
         if (db.prepare('SELECT 1 FROM pos_ignored WHERE toast_item_name = ?').get(t.name)) {
@@ -514,16 +526,23 @@ function makeLedger(db) {
         applyLine(lineId, item, t.qty, importId, ts, user);
         matched++;
       }
-      return { importId, matched, ignored, unmatched, total: totals.size };
+      return { importId, matched, ignored, unmatched, total: totals.size, revived: [...revived] };
     });
     return tx();
   }
 
+  const revived = new Set(); // names restored by the sales being applied right now
   function applyLine(lineId, item, qty, importId, ts, user) {
     recordMovement({ productId: item.product_id, qty: -(qty * item.servings_per_sale), type: 'sale', refType: 'sales_import', refId: importId,
       note: `${qty} x ${item.toast_item_name}`, user, ts });
     db.prepare('UPDATE sales_import_lines SET applied = 1 WHERE id = ?').run(lineId);
     if (qty > 0) db.prepare('UPDATE pos_items SET last_sold_at = MAX(COALESCE(last_sold_at, 0), ?) WHERE id = ?').run(ts, item.id);
+    // Sold again: an archived product comes back so it counts and orders again.
+    const prod = db.prepare('SELECT id, name, archived_at FROM products WHERE id = ?').get(item.product_id);
+    if (qty > 0 && prod && prod.archived_at) {
+      db.prepare('UPDATE products SET archived_at = NULL WHERE id = ?').run(prod.id);
+      revived.add(prod.name);
+    }
   }
 
   // After the owner links or ignores items, deplete stock for the lines that were waiting.

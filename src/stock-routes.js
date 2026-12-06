@@ -97,7 +97,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 // ---------- mount ----------
 
 function mount(app, deps) {
-  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage } = deps;
+  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '' } = deps;
   const orders = makeOrders(ledger);
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
@@ -124,7 +124,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -488,7 +488,7 @@ ${actorNavHtml(req.actor)}
         user: req.actor.name, allowBeforeCount: req.body.allowBeforeCount === '1',
       });
       const waiting = result.unmatched.length;
-      bounce(res, '/stock/sales', 'ok', `Imported ${result.matched} items${result.ignored ? `, ${result.ignored} ignored` : ''}.${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} still need a product link (below).` : ' Everything was linked.'}`);
+      bounce(res, '/stock/sales', 'ok', `Imported ${result.matched} items${result.ignored ? `, ${result.ignored} ignored` : ''}${result.revived.length ? `, brought back ${result.revived.join(', ')} (sold again)` : ''}.${waiting ? ` ${waiting} item${waiting === 1 ? '' : 's'} still need a product link (below).` : ' Everything was linked.'}`);
     } catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
   });
 
@@ -666,6 +666,50 @@ ${actorNavHtml(req.actor)}
   orderAction('placed', (id, who) => orders.markPlaced(id, who), 'Marked as placed.');
   orderAction('received', (id) => orders.markReceived(id), 'Marked as received.');
   orderAction('cancel', (id) => orders.cancelOrder(id), 'Order cancelled.');
+
+  // ----- Idle items (nothing sold in 90 days) -----
+  app.get('/stock/idle', inv, (req, res) => {
+    const { stale, items } = idle.candidates({ days: idleDays });
+    const pend = idle.pending();
+    const pendRows = pend.map((r) => `<tr><td>${esc(r.name)}<div class="muted" style="font-size:12px">${r.idle_days} days idle · asked ${esc(new Date(r.asked_at).toISOString().slice(0, 10))} · ${esc(idle.codeOf(r.id))}</div></td>
+      <td class="num" style="white-space:nowrap"><form method="POST" action="/stock/idle/${r.id}/archive" style="display:inline"><button type="submit">Archive</button></form>
+        <form method="POST" action="/stock/idle/${r.id}/keep" style="display:inline"><button type="submit" class="secondary-btn">Keep</button></form></td></tr>`).join('');
+    const rows = items.map((c) => `<tr><td><a href="/stock/products/${c.product.id}">${esc(c.product.name)}</a></td>
+      <td class="num">${c.idleDays}d</td><td class="num hide-sm">${c.stockUnits > 0 ? esc(unitsText(c.product.stock_servings, c.product)) : '—'}</td><td class="num hide-sm">${money(c.valueCents)}</td></tr>`).join('');
+    page(req, res, 'Idle items', `
+      ${banner(req)}
+      <p class="subtitle">Items with no sale in ${idleDays} days. Every Monday the owners get a text listing new ones; reply YES I# to archive or NO I# to keep. Archived items drop out of counts and orders, and come back by themselves if they sell again.</p>
+      ${stale ? `<div class="error-banner">${esc(stale.reason)}</div>` : ''}
+      ${pend.length ? `<h3>Waiting for an answer (${pend.length})</h3><table class="stock">${pendRows}</table>` : ''}
+      <h3>Idle now, not asked yet (${items.length})</h3>
+      ${rows ? `<table class="stock"><tr><th>Product</th><th class="num">Idle</th><th class="num hide-sm">On hand</th><th class="num hide-sm">Value</th></tr>${rows}</table>
+        <form method="POST" action="/stock/idle/ask"><p><button type="submit">Text the owners about these now</button></p></form>`
+        : '<p class="subtitle">Nothing idle right now.</p>'}`, { current: 'idle' });
+  });
+
+  app.post('/stock/idle/ask', inv, async (req, res) => {
+    try {
+      const out = await runIdleCheck();
+      bounce(res, '/stock/idle', out.ok ? 'ok' : 'error', out.message);
+    } catch (err) { bounce(res, '/stock/idle', 'error', err.message); }
+  });
+  const idleAction = (name, decision, msg) => app.post(`/stock/idle/:id/${name}`, inv, (req, res) => {
+    const out = idle.resolve(Number(req.params.id), decision, req.actor.name);
+    if (!out.ok) return bounce(res, '/stock/idle', 'error', out.already ? `Already ${out.already}${out.by ? ` by ${out.by}` : ''}.` : out.error);
+    bounce(res, '/stock/idle', 'ok', `${out.request.name}: ${msg}`);
+  });
+  idleAction('archive', 'archive', 'archived.');
+  idleAction('keep', 'keep', 'kept.');
+
+  // Used by the Monday job and the "text the owners now" button.
+  async function runIdleCheck() {
+    const out = idle.ask({ days: idleDays });
+    if (out.stale && !out.created.length) return { ok: false, message: out.stale.reason, ...out };
+    if (!out.created.length) return { ok: true, message: 'Nothing new is idle.', ...out };
+    if (notifyOwners) await notifyOwners(idle.digestText(out.created, { days: idleDays, remaining: out.remaining, venue: venueName }));
+    return { ok: true, message: `Texted the owners about ${out.created.length} item${out.created.length === 1 ? '' : 's'}.`, ...out };
+  }
+  if (deps.registerIdleJob) deps.registerIdleJob(runIdleCheck);
 
   // ----- Counts and audits -----
   app.get('/stock/count', aud, (req, res) => {

@@ -770,6 +770,28 @@ async function submitManualSpecial(req, res) {
   `);
 }
 
+// Idle-item questions ("hasn't sold in 90 days, archive it?") use codes like
+// I12; "ALL" answers every open one. Returns the reply text, or null when
+// the code isn't an idle request so other reply types can take over.
+let stockIdle = null;
+function handleIdleReply(owner, decision, code) {
+  if (!stockIdle || !code) return null;
+  const all = /^all$/i.test(code);
+  const m = code.match(/^i(\d+)$/i);
+  if (!all && !m) return null;
+  const pend = stockIdle.pending();
+  const targets = all ? pend : pend.filter((r) => r.id === Number(m[1]));
+  if (!targets.length) {
+    if (all) return null;
+    const known = stockIdle.find(Number(m[1]));
+    if (known) return `${known.name} was already ${known.status}${known.resolved_by ? ` by ${known.resolved_by}` : ''}.`;
+    return 'No matching idle item. Check the code in the text, e.g. YES I12.';
+  }
+  const verb = decision === 'YES' ? 'archive' : 'keep';
+  const names = targets.map((r) => (stockIdle.resolve(r.id, verb, owner.name), r.name));
+  return `${decision === 'YES' ? 'Archived' : 'Keeping'}: ${names.join(', ')}.`;
+}
+
 // An owner's YES/NO reply to a manual special request. Returns true if the
 // code matched a pending special (and was handled), false to let the caller
 // carry on with other kinds of replies.
@@ -2698,6 +2720,11 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
   const bartender = db.findBartenderByPhone(from);
   const owner = db.findOwnerByPhone(from);
 
+  // Owners answer idle-item questions ("YES I12" / "NO ALL").
+  if (owner && decision) {
+    const idleReply = handleIdleReply(owner, decision, code);
+    if (idleReply) return res.send(sms.shiftReplyTwiml(idleReply));
+  }
   // Owners can answer a manual special request with YES or NO.
   if (owner && decision && (await handleManualSpecialReply(owner, decision, code))) {
     return res.send('<Response></Response>');
@@ -2824,12 +2851,30 @@ function startCoverageEscalation() {
   setInterval(tick, COVERAGE_CHECK_INTERVAL_MS);
 }
 
+const IDLE_DAYS = Number(process.env.IDLE_DAYS) || 90;
+let runIdleCheck = null;
 if (LEDGER_ENABLED) {
+  const stockLedger = require('./src/ledger').open();
+  stockIdle = require('./src/idle').makeIdle(stockLedger);
   require('./src/stock-routes').mount(app, {
-    ledger: require('./src/ledger').open(),
+    ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS,
+    notifyOwners: (text) => sms.notifyOwnersShift(text),
+    venueName: VENUE_NAME,
+    registerIdleJob: (fn) => { runIdleCheck = fn; },
     requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage,
   });
   console.log('INVENTORY_MODE=ledger: local stock ledger is on at /stock.');
+}
+
+// Mondays 10am: ask the owners about anything that hasn't sold in IDLE_DAYS days.
+function startIdleChecks() {
+  if (!runIdleCheck) return;
+  const cron = require('node-cron');
+  const tz = process.env.APP_TIMEZONE || 'America/New_York';
+  cron.schedule('0 10 * * 1', () => {
+    runIdleCheck().then((out) => console.log('[idle]', out.message)).catch((err) => console.error('Idle check failed:', err.message));
+  }, { timezone: tz });
+  console.log(`Idle-item check scheduled for Mondays 10:00 (${tz}).`);
 }
 
 const PORT = process.env.PORT || 3000;
@@ -2851,4 +2896,5 @@ app.listen(PORT, () => {
   }
   scheduler.start();
   startCoverageEscalation();
+  startIdleChecks();
 });
