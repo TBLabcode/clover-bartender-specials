@@ -121,7 +121,9 @@ async function postToInstagramCarousel(imageUrls, caption) {
 
 // Posts to both platforms independently — one failing doesn't block the other.
 // Returns { facebook: { success, id? , error? }, instagram: { success, id?, error? } }
-async function postPhotos(imageUrls, caption) {
+// instagramUrls (optional) are same-order copies sized for Instagram's aspect-ratio limits; Facebook always gets imageUrls.
+async function postPhotos(imageUrls, caption, { instagramUrls } = {}) {
+  const igUrls = instagramUrls && instagramUrls.length === imageUrls.length ? instagramUrls : imageUrls;
   const multi = imageUrls.length > 1;
   if (process.env.SOCIAL_DRY_RUN === 'true') {
     console.log(`[DRY RUN] Would post to Facebook + Instagram:\n${caption}\nImages (${imageUrls.length}): ${imageUrls.join(', ')}`);
@@ -141,7 +143,7 @@ async function postPhotos(imageUrls, caption) {
       .then((id) => ({ success: true, id }))
       .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message })),
     instagramReady
-      ? (multi ? postToInstagramCarousel(imageUrls, caption) : postToInstagram(imageUrls[0], caption))
+      ? (multi ? postToInstagramCarousel(igUrls, caption) : postToInstagram(igUrls[0], caption))
         .then((id) => ({ success: true, id }))
         .catch((err) => ({ success: false, error: err.response?.data?.error?.message || err.message }))
       : Promise.resolve({ success: false, skipped: true }),

@@ -63,4 +63,35 @@ async function prepareReceiptImage(inputBuffer) {
   return { buffer: out, mimeType: 'image/jpeg' };
 }
 
-module.exports = { prepareReceiptImage, isHeic };
+// Instagram only accepts photos between 4:5 (tall) and 1.91:1 (wide) and answers
+// "The aspect ratio is not supported" to anything else, e.g. a 3:4 phone portrait
+// or a tall screenshot. Facebook takes any shape, so the original goes to
+// Facebook and this padded copy (the photo shown whole, on a blurred, enlarged
+// copy of itself) goes to Instagram. Returns null when the photo already fits.
+const IG_MIN_RATIO = 0.8;
+const IG_MAX_RATIO = 1.91;
+const IG_MAX_BYTES = 7 * 1024 * 1024; // Instagram's limit is 8 MB
+const IG_LONG_EDGE_STEPS = [2000, 1600, 1200];
+
+async function prepareInstagramImage(inputPath) {
+  const base = await sharp(inputPath).rotate().toBuffer({ resolveWithObject: true });
+  const { width: w, height: h } = base.info;
+  const ratio = w / h;
+  if (ratio >= IG_MIN_RATIO - 0.005 && ratio <= IG_MAX_RATIO + 0.005) return null;
+  const tooTall = ratio < IG_MIN_RATIO;
+  const canvasW = tooTall ? Math.ceil(h * IG_MIN_RATIO) : w;
+  const canvasH = tooTall ? h : Math.ceil(w / IG_MAX_RATIO);
+  const backdrop = await sharp(base.data).resize(canvasW, canvasH, { fit: 'cover' }).blur(30).modulate({ brightness: 0.7 }).toBuffer();
+  const composed = await sharp(backdrop)
+    .composite([{ input: base.data, left: Math.round((canvasW - w) / 2), top: Math.round((canvasH - h) / 2) }])
+    .jpeg({ quality: 90 })
+    .toBuffer();
+  let out = composed;
+  for (const edge of IG_LONG_EDGE_STEPS) {
+    out = await sharp(composed).resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 88 }).toBuffer();
+    if (out.length <= IG_MAX_BYTES) break;
+  }
+  return out;
+}
+
+module.exports = { prepareReceiptImage, prepareInstagramImage, isHeic, IG_MIN_RATIO, IG_MAX_RATIO };

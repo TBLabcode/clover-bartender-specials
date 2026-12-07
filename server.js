@@ -34,7 +34,7 @@ const social = require('./src/social');
 const { withHashtags } = require('./src/hashtags');
 const receipt = require('./src/receipt');
 const { findInvoiceChanges, formatInvoiceAlert } = require('./src/invoiceCheck');
-const { prepareReceiptImage } = require('./src/image');
+const { prepareReceiptImage, prepareInstagramImage } = require('./src/image');
 
 // Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22.
 const DRINKS_PER_750ML = 17;
@@ -1228,7 +1228,8 @@ setInterval(() => {
 app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploadMiddleware, async (req, res) => {
   const caption = (req.body.caption || '').trim();
   const files = [...((req.files && req.files.photos) || []), ...((req.files && req.files.photo) || [])];
-  const removeFiles = () => files.forEach((f) => fs.unlink(f.path, () => {}));
+  const igCopies = [];
+  const removeFiles = () => { files.forEach((f) => fs.unlink(f.path, () => {})); igCopies.forEach((f) => fs.unlink(f, () => {})); };
 
   if (!files.length) {
     return res.redirect('/social/new?error=' + encodeURIComponent('Please attach a JPEG or PNG photo.'));
@@ -1255,9 +1256,25 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
   const imageUrls = files.map((f) => `${req.protocol}://${req.get('host')}/uploads/${f.filename}`);
 
   try {
+    // Instagram rejects shapes outside 4:5 to 1.91:1, so those photos get a padded copy for Instagram only.
+    const instagramUrls = [];
+    for (let i = 0; i < files.length; i++) {
+      let url = imageUrls[i];
+      try {
+        const padded = await prepareInstagramImage(files[i].path);
+        if (padded) {
+          const name = `ig-${path.basename(files[i].filename, path.extname(files[i].filename))}.jpg`;
+          fs.writeFileSync(path.join(UPLOADS_DIR, name), padded);
+          igCopies.push(path.join(UPLOADS_DIR, name));
+          url = `${req.protocol}://${req.get('host')}/uploads/${name}`;
+        }
+      } catch (e) { console.error('[social] Instagram resize failed, using the original:', e.message); }
+      instagramUrls.push(url);
+    }
+
     // Hashtags are added automatically (see src/hashtags.js). The duplicate
     // check above used the bartender's own caption, since the tags vary.
-    const result = await social.postPhotos(imageUrls, withHashtags(caption));
+    const result = await social.postPhotos(imageUrls, withHashtags(caption), { instagramUrls });
     removeFiles();
 
     const lines = [
