@@ -303,6 +303,7 @@ function open(dbPath = DEFAULT_PATH) {
   for (const [c, d] of [['boost_pct', 'REAL'], ['boost_note', 'TEXT'], ['flags', 'TEXT'], ['blocked', 'INTEGER NOT NULL DEFAULT 0'], ['approvals_needed', 'INTEGER NOT NULL DEFAULT 1'],
     ['first_approver', 'TEXT'], ['first_approved_at', 'INTEGER'], ['away_made', 'INTEGER NOT NULL DEFAULT 0']]) ensureColumn('orders', c, d);
   ensureColumn('order_lines', 'base_units', 'REAL');
+  ensureColumn('pos_items', 'menu_groups', 'TEXT');
   ensureColumn('order_lines', 'suggested_units', 'REAL');
   for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
   return makeLedger(db);
@@ -467,6 +468,34 @@ function makeLedger(db) {
   const listPosItems = () => db.prepare(`SELECT pi.*, p.name AS product_name FROM pos_items pi
     JOIN products p ON p.id = pi.product_id ORDER BY lower(pi.toast_item_name)`).all();
   const unmapPosItem = (id) => db.prepare('DELETE FROM pos_items WHERE id = ?').run(id);
+
+  // ---------- Toast menu groups (which items are bombs, cocktails, ...) ----------
+  // rows: [{ name, groups: [..] }] from Toast's "All levels" export. Only items already linked are tagged.
+  function tagMenuGroups(rows) {
+    let tagged = 0;
+    db.transaction(() => {
+      for (const r of rows) {
+        const groups = [...new Set((r.groups || []).map((g) => String(g).trim()).filter(Boolean))];
+        if (!groups.length) continue;
+        const res = db.prepare('UPDATE pos_items SET menu_groups = ? WHERE toast_item_name = ?').run(groups.join('|'), r.name);
+        tagged += res.changes;
+      }
+    })();
+    return tagged;
+  }
+  const itemGroups = (item) => (item && item.menu_groups ? item.menu_groups.split('|') : []);
+  function menuGroups() {
+    const counts = new Map();
+    for (const r of db.prepare('SELECT menu_groups FROM pos_items WHERE menu_groups IS NOT NULL').all()) {
+      for (const g of r.menu_groups.split('|')) counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    return [...counts].map(([name, items]) => ({ name, items })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  function getRecipeGroups() {
+    try { const g = JSON.parse(getSetting('recipe_groups') || 'null'); if (Array.isArray(g)) return g; } catch (e) { /* default below */ }
+    return ['Bombs', 'Cocktails'];
+  }
+  const setRecipeGroups = (list) => setSetting('recipe_groups', JSON.stringify([...new Set((list || []).map(String))]));
 
   // ---------- recipes ----------
   const recipeParts = (posItemId) => db.prepare(`SELECT c.id, c.product_id, c.servings, p.name AS product_name, p.category, p.servings_per_unit, p.size_ml
@@ -799,7 +828,7 @@ function makeLedger(db) {
     upsertVendor, getVendor, updateVendor, setVendorProducts, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
-    mapPosItem, listPosItems, unmapPosItem, setRecipe, listRecipes, recipeParts, recipesUsing,
+    mapPosItem, listPosItems, unmapPosItem, tagMenuGroups, itemGroups, menuGroups, getRecipeGroups, setRecipeGroups, setRecipe, listRecipes, recipeParts, recipesUsing,
     importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, resetBeforeCount, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
     receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,

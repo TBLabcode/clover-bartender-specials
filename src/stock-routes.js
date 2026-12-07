@@ -91,22 +91,7 @@ function guessProduct(name, hint = '', sizeMl = null, kegSize = null) {
   return { category: 'other', unitLabel: 'unit', servingsPerUnit: 1, servingsPerSale: 1 };
 }
 
-function tokens(s) {
-  return new Set(String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((t) => t.length > 1));
-}
-function bestProductMatch(name, products) {
-  const want = tokens(name);
-  if (!want.size) return null;
-  let best = null; let bestScore = 0;
-  for (const p of products) {
-    const have = tokens(p.name);
-    let overlap = 0;
-    for (const t of want) if (have.has(t)) overlap++;
-    const score = overlap / Math.max(want.size, have.size);
-    if (score > bestScore) { best = p; bestScore = score; }
-  }
-  return bestScore >= 0.6 ? best : null;
-}
+const { tokens, bestProductMatch } = require('./match');
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
@@ -1007,7 +992,11 @@ ${actorNavHtml(req.actor)}
     const recipeList = ledger.listRecipes();
     const waiting = recipes ? recipes.pending() : [];
     const has = new Set(recipeList.map((r) => r.toast_item_name.toLowerCase()));
-    const likely = ledger.listPosItems().filter((m) => LIKELY_RECIPE.test(m.toast_item_name) && !has.has(m.toast_item_name.toLowerCase()));
+    const recipeGroups = ledger.getRecipeGroups();
+    const anyTagged = ledger.listPosItems().some((m) => m.menu_groups);
+    const likely = ledger.listPosItems().filter((m) => !has.has(m.toast_item_name.toLowerCase())
+      && (anyTagged ? ledger.itemGroups(m).some((g) => recipeGroups.includes(g)) : LIKELY_RECIPE.test(m.toast_item_name)));
+    const groupList = ledger.menuGroups();
     const all = ledger.listPosItems().filter((m) => !has.has(m.toast_item_name.toLowerCase()));
     const stockProducts = ledger.listProducts();
     const missingBombVodkas = [...new Set(likely.map((m) => bombFlavor(m.toast_item_name)).filter((f) => f && !flavorProduct(f, stockProducts)).map((f) => `${f} Vodka`))];
@@ -1024,11 +1013,19 @@ ${actorNavHtml(req.actor)}
       ${missingBombVodkas.length ? `<div class="error-banner" style="background:none;border:1px solid rgba(128,128,128,.5)"><strong>Bomb vodkas not in your stock list yet:</strong> ${missingBombVodkas.map((n) => esc(n)).join(', ')}.
         <form method="POST" action="/stock/recipes/bomb-products" style="display:inline"><button type="submit">Create them</button></form>
         <div class="muted" style="font-size:12px">Each is one generic product (liquor, 17 servings a bottle), so it works whether you pour Smirnoff or Pinnacle. When an invoice arrives, link either brand to it.</div></div>` : ''}
-      ${likely.length ? `<h3>Probably need a recipe (${likely.length})</h3>
-        <p class="subtitle">Picked by name. Until each has a recipe, it depletes whatever single product it was linked to, which is probably wrong.</p>
+      <p class="subtitle"><strong>${recipeList.length} of ${recipeList.length + likely.length}</strong> drinks that need a recipe have one.${anyTagged ? ` (Drinks = Toast menu groups ${recipeGroups.map((g) => esc(g)).join(', ') || 'none chosen'}.)` : ' (Picked by name until you tag menu groups below.)'}</p>
+      ${likely.length ? `<h3>Still need a recipe (${likely.length})</h3>
+        <p class="subtitle">Until each has a recipe, it depletes whatever single product it was linked to, which is probably wrong.</p>
         <table class="stock">${likely.map((m) => `<tr><td>${esc(m.toast_item_name)}</td><td class="num"><a href="/stock/recipes/edit?item=${encodeURIComponent(m.toast_item_name)}">Add recipe</a></td></tr>`).join('')}</table>` : ''}
       <h3>Recipes (${recipeList.length})</h3>
       ${rows ? `<table class="stock">${rows}</table>` : '<p class="subtitle">None yet.</p>'}
+      ${req.actor.isOwner ? `<details ${recipeList.length ? '' : 'open'}><summary><strong>Paste a list of recipes</strong></summary>
+        <p class="subtitle">One drink per line: <code>Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull</code>. Ounces work for liquor, draft, and anything with a can or bottle size on file; otherwise use servings (<code>1 serving</code>) or <code>1 can</code>. You see exactly what will be saved before anything changes.</p>
+        <form method="POST" action="/stock/recipes/paste"><textarea name="text" rows="8" style="width:100%" placeholder="Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull&#10;Baby Guinness = 1 oz Kahlua + 0.5 oz Baileys"></textarea><p><button type="submit">Check these recipes</button></p></form></details>
+        <details><summary><strong>Which Toast menu groups are drinks?</strong></summary>
+          <p class="subtitle">Upload Toast's <em>All levels.csv</em> from a Product Mix export so each item knows its menu group. Then tick the groups whose items need recipes.</p>
+          <form method="POST" action="/stock/recipes/groups/import" enctype="multipart/form-data" class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /><button type="submit">Read menu groups</button></form>
+          ${groupList.length ? `<form method="POST" action="/stock/recipes/groups/save">${groupList.map((g) => `<label style="display:block"><input type="checkbox" name="group" value="${esc(g.name)}" ${recipeGroups.includes(g.name) ? 'checked' : ''} /> ${esc(g.name)} <span class="muted">(${g.items} items)</span></label>`).join('')}<p><button type="submit">Save</button></p></form>` : ''}</details>` : ''}
       <h3>Add a recipe for another item</h3>
       <form method="GET" action="/stock/recipes/edit" class="row-form"><input name="item" list="posnames" placeholder="Menu item name" required style="min-width:220px" />
         <datalist id="posnames">${all.map((m) => `<option value="${esc(m.toast_item_name)}"></option>`).join('')}</datalist><button type="submit">Start</button></form>`, { current: 'recipes' });
@@ -1057,6 +1054,72 @@ ${actorNavHtml(req.actor)}
         const name = `${f} Vodka`; ledger.addProduct({ name, category: 'liquor', unitLabel: 'bottle', servingsPerUnit: 17 }); made.push(name);
       }
       bounce(res, '/stock/recipes', 'ok', made.length ? `Created: ${made.join(', ')}.` : 'Nothing to create.');
+    } catch (err) { bounce(res, '/stock/recipes', 'error', err.message); }
+  });
+
+  const ownerRecipes = (req, res) => { if (req.actor.isOwner) return true; bounce(res, '/stock/recipes', 'error', 'Only an owner can do that.'); return false; };
+
+  app.post('/stock/recipes/groups/import', inv, upload.single('csv'), (req, res) => {
+    if (!ownerRecipes(req, res)) return;
+    if (!req.file) return bounce(res, '/stock/recipes', 'error', 'Choose the All levels.csv file.');
+    try {
+      const rows = parseCsv(req.file.buffer.toString('utf8')); const head = rows.shift() || [];
+      const col = (n) => head.findIndex((h) => h.trim().toLowerCase() === n);
+      const iItem = head.findIndex((h) => /^item\b/i.test(h.trim())); const iGroup = col('menu group');
+      if (iItem < 0 || iGroup < 0) throw new Error('That does not look like the All levels export (it needs "Menu group" and "Item" columns).');
+      const byItem = new Map();
+      for (const r of rows) {
+        const name = String(r[iItem] || '').trim(); const g = String(r[iGroup] || '').trim();
+        if (!name || !g) continue;
+        (byItem.get(name) || byItem.set(name, []).get(name)).push(g);
+      }
+      const tagged = ledger.tagMenuGroups([...byItem].map(([name, groups]) => ({ name, groups })));
+      bounce(res, '/stock/recipes', 'ok', `Tagged ${tagged} items with their menu groups. Now tick the groups that are drinks.`);
+    } catch (err) { bounce(res, '/stock/recipes', 'error', err.message); }
+  });
+  app.post('/stock/recipes/groups/save', inv, (req, res) => {
+    if (!ownerRecipes(req, res)) return;
+    ledger.setRecipeGroups([].concat(req.body.group || []));
+    bounce(res, '/stock/recipes', 'ok', 'Saved.');
+  });
+
+  // Paste -> preview -> confirm. Nothing is saved until the owner confirms the preview.
+  app.post('/stock/recipes/paste', inv, (req, res) => {
+    if (!ownerRecipes(req, res)) return;
+    const text = String(req.body.text || '');
+    const parsed = require('./recipes').parseRecipeText(text, ledger.listProducts());
+    if (!parsed.length) return bounce(res, '/stock/recipes', 'error', 'Paste at least one recipe line.');
+    const bad = parsed.filter((x) => x.errors.length);
+    const has = new Set(ledger.listRecipes().map((r) => r.toast_item_name.toLowerCase()));
+    const pretty = (parts) => parts.map((p) => { const prod = ledger.getProduct(p.productId); return prod ? ozText({ servings: p.servings, category: prod.category, size_ml: prod.size_ml, servings_per_unit: prod.servings_per_unit, product_name: prod.name }) : esc(p.name); }).join(' + ');
+    if (bad.length) {
+      return page(req, res, 'Fix these recipes', `
+        <div class="error-banner">Nothing was saved. Fix the lines below and check again.</div>
+        ${parsed.map((x) => `<p><strong>${esc(x.item)}</strong>${x.errors.length ? x.errors.map((e) => `<br><span class="neg">${esc(e)}</span>`).join('') : ` <span class="pos">ok</span>: ${pretty(x.parts)}`}</p>`).join('')}
+        <form method="POST" action="/stock/recipes/paste"><textarea name="text" rows="10" style="width:100%">${esc(text)}</textarea><p><button type="submit">Check again</button></p></form>`, { current: 'recipes' });
+    }
+    const payload = JSON.stringify(parsed.map((x) => ({ item: x.item, parts: x.parts.map((p) => ({ productId: p.productId, servings: p.servings })) })));
+    const unknownItems = parsed.filter((x) => !ledger.listPosItems().some((m) => m.toast_item_name.toLowerCase() === x.item.toLowerCase()));
+    page(req, res, 'Check these recipes', `
+      <p class="subtitle">${parsed.length} recipe${parsed.length === 1 ? '' : 's'} ready. Look them over, then save.</p>
+      <table class="stock">${parsed.map((x) => `<tr><td><strong>${esc(x.item)}</strong>${has.has(x.item.toLowerCase()) ? ' <span class="neg">replaces its current recipe</span>' : ''}</td><td class="muted">${pretty(x.parts)}</td></tr>`).join('')}</table>
+      ${unknownItems.length ? `<p class="muted">${unknownItems.map((x) => esc(x.item)).join(', ')} ${unknownItems.length === 1 ? 'is' : 'are'} not in your Toast item list yet. The recipe is kept and starts counting when a sale with exactly that name is imported.</p>` : ''}
+      <form method="POST" action="/stock/recipes/paste/confirm"><input type="hidden" name="data" value="${esc(payload)}" /><button type="submit">Save ${parsed.length} recipe${parsed.length === 1 ? '' : 's'}</button> <a href="/stock/recipes">Cancel</a></form>`, { current: 'recipes' });
+  });
+  app.post('/stock/recipes/paste/confirm', inv, (req, res) => {
+    if (!ownerRecipes(req, res)) return;
+    try {
+      const list = JSON.parse(String(req.body.data || '[]'));
+      if (!Array.isArray(list) || !list.length || list.length > 200) throw new Error('Nothing to save.');
+      let retired = 0;
+      ledger.db.transaction(() => {
+        for (const x of list) {
+          const parts = (x.parts || []).map((p) => ({ productId: Number(p.productId), servings: Number(p.servings) }));
+          if (!x.item || !parts.length || parts.some((p) => !ledger.getProduct(p.productId) || !(p.servings > 0))) throw new Error(`The recipe for ${x.item || 'one drink'} is not valid. Paste it again.`);
+          if (ledger.setRecipe(String(x.item), parts, { retirePlaceholder: true }).retiredProduct) retired++;
+        }
+      })();
+      bounce(res, '/stock/recipes', 'ok', `Saved ${list.length} recipe${list.length === 1 ? '' : 's'}.${retired ? ` ${retired} placeholder product${retired === 1 ? '' : 's'} retired.` : ''}`);
     } catch (err) { bounce(res, '/stock/recipes', 'error', err.message); }
   });
 

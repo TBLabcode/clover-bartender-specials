@@ -2,6 +2,8 @@
 // get a text ("YES R5" / "NO R5") and, once approved, the recipe is saved so every sale of that drink
 // depletes each ingredient. Nothing changes stock until an owner says yes.
 
+const { bestProductMatch } = require('./match');
+
 const OZ_PER_SERVING = { liquor: 1.5, draft: 19.2 };
 const MAX_PENDING_PER_PERSON = 5;
 const MAX_INGREDIENTS = 8;
@@ -21,6 +23,53 @@ function toServings(product, amount, unit) {
 }
 const round4 = (n) => Math.round(n * 10000) / 10000;
 const r1 = (n) => Math.round(n * 10) / 10;
+
+// Reads pasted recipe lines, one drink per line:
+//   Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull
+// Ingredients are separated by + (or ; or ,). Amounts: oz, servings/each/shot (= 1 serving), or can/bottle/unit.
+// Returns [{ line, item, parts: [{ productId, name, servings, shown }], errors: [] }]; nothing is saved here.
+const FRACTION = /^(\d+)\s*\/\s*(\d+)$/;
+function parseAmount(tok) {
+  const t = String(tok).trim();
+  const f = t.match(FRACTION);
+  if (f) return Number(f[1]) / Number(f[2]);
+  const n = Number(t);
+  return Number.isFinite(n) ? n : NaN;
+}
+function parseRecipeText(text, products) {
+  const active = products.filter((p) => !p.archived_at);
+  const out = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const split = line.match(/^(.+?)\s*(?:=|:)\s*(.+)$/);
+    if (!split) { out.push({ line, item: line, parts: [], errors: ['Write it as: Drink name = 1 oz Something + 2 oz Something else'] }); continue; }
+    const item = split[1].trim().replace(/\s+/g, ' ');
+    const entry = { line, item, parts: [], errors: [] };
+    const seen = new Map();
+    for (const piece of split[2].split(/\s*(?:\+|;|,)\s*/).filter(Boolean)) {
+      const m = piece.match(/^((?:\d+\s*\/\s*\d+)|(?:\d*\.?\d+))\s*(oz|ounces?|servings?|each|cans?|bottles?|units?|shots?)?\s+(.+)$/i)
+        || (() => { const t = piece.match(/^(.+?)\s+((?:\d+\s*\/\s*\d+)|(?:\d*\.?\d+))\s*(oz|ounces?|servings?|each|cans?|bottles?|units?|shots?)?$/i); return t ? [t[0], t[2], t[3], t[1]] : null; })();
+      if (!m) { entry.errors.push(`"${piece}": could not read an amount (use e.g. "1 oz Orange Vodka").`); continue; }
+      const amount = parseAmount(m[1]); const unitWord = (m[2] || '').toLowerCase().replace(/s$/, ''); const name = m[3].trim();
+      const product = active.find((p) => p.name.toLowerCase() === name.toLowerCase()) || bestProductMatch(name, active);
+      if (!product) { entry.errors.push(`"${name}": no product by that name. Check the spelling, or add it as a product first.`); continue; }
+      if (!(amount > 0)) { entry.errors.push(`"${piece}": the amount must be greater than zero.`); continue; }
+      let servings;
+      try {
+        if (unitWord === 'oz' || unitWord === 'ounce') servings = toServings(product, amount, 'oz');
+        else if (unitWord === 'can' || unitWord === 'bottle' || unitWord === 'unit') servings = amount * (product.servings_per_unit || 1);
+        else if (unitWord === '') servings = OZ_PER_SERVING[product.category] || product.size_ml > 0 ? toServings(product, amount, 'oz') : amount;
+        else servings = amount; // servings, each, shot
+      } catch (err) { entry.errors.push(`${err.message}`); continue; }
+      seen.set(product.id, { productId: product.id, name: product.name, servings: (seen.get(product.id) ? seen.get(product.id).servings : 0) + servings });
+    }
+    entry.parts = [...seen.values()].map((p) => ({ ...p, servings: Math.round(p.servings * 10000) / 10000 }));
+    if (!entry.errors.length && !entry.parts.length) entry.errors.push('No ingredients found.');
+    out.push(entry);
+  }
+  return out;
+}
 
 function makeRecipes(ledger, { venueName = '' } = {}) {
   const db = ledger.db;
@@ -183,4 +232,4 @@ function mountBartender(app, { ledger, recipes, requireBartenderAuth, requireCur
   });
 }
 
-module.exports = { makeRecipes, mountBartender, toServings, OZ_PER_SERVING };
+module.exports = { makeRecipes, mountBartender, toServings, parseRecipeText, OZ_PER_SERVING };
