@@ -106,20 +106,28 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
   });
   const todayStr = (ms = now()) => new Date(ms).toISOString().slice(0, 10);
 
-  // Away mode: while on, orders can only be the app's own suggestion (plus a capped boost), and
-  // anything that looks unusual is blocked outright instead of needing a second owner.
+  // Away mode: while it is on, the text messages about orders, deliveries, confirmations and follow-ups
+  // go to the owner who is covering (the delegate), with a copy to the others if asked. Optionally,
+  // orders are also locked to exactly what the app suggests (plus a capped boost).
   function getAway() {
     let a = null; try { a = JSON.parse(ledger.getSetting('away') || 'null'); } catch (e) { a = null; }
     if (!a || !a.on) return { on: false };
     if (a.until && a.until < todayStr()) { ledger.setSetting('away', null); return { on: false, expired: true }; }
     return a;
   }
-  function setAway(on, { user = null, until = null } = {}) {
+  function setAway(on, { user = null, until = null, delegateId = null, delegateName = null, copyMe = true, lock = true } = {}) {
     if (!on) { ledger.setSetting('away', null); return { on: false }; }
     if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) throw new Error('Enter the return date as yyyy-mm-dd, or leave it empty.');
     if (until && until < todayStr()) throw new Error('The return date has already passed.');
-    const a = { on: true, by: user, since: now(), until: until || null };
+    if (!delegateId) throw new Error('Pick the owner who will cover for you.');
+    const a = { on: true, by: user, since: now(), until: until || null, delegateId, delegateName, copyMe: !!copyMe, lock: !!lock };
     ledger.setSetting('away', JSON.stringify(a)); return a;
+  }
+  // Which owners should be texted right now (null = everyone, the normal case).
+  function routedOwnerIds(allOwnerIds) {
+    const a = getAway();
+    if (!a.on || !a.delegateId || !allOwnerIds.includes(a.delegateId)) return null;
+    return a.copyMe ? allOwnerIds : [a.delegateId];
   }
 
   // What the app would order for one vendor right now: Map(productId -> units).
@@ -134,16 +142,16 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
     const sugMap = suggestedFor(vendorId, sug);
     const away = getAway();
     let keep = (lines || []).filter((l) => Number(l.units) > 0);
-    if (away.on) {
-      // Whatever was typed is ignored: away mode orders exactly what the app suggests.
+    if (away.on && away.lock) {
+      // Whatever was typed is ignored: locked orders are exactly what the app suggests.
       keep = [...sugMap].map(([productId, units]) => ({ productId, units }));
-      if (!keep.length) throw new Error('Away mode is on, and the app has nothing to suggest for this vendor right now.');
-      note = [note, 'Away mode: quantities are the app\'s suggestion.'].filter(Boolean).join(' ');
+      if (!keep.length) throw new Error('Away mode locks orders to the app suggestion, and the app has nothing to suggest for this vendor right now.');
+      note = [note, 'Away mode: quantities locked to the app suggestion.'].filter(Boolean).join(' ');
     }
     if (!keep.length) throw new Error('An order needs at least one item.');
     const id = db.transaction(() => {
       const oid = db.prepare('INSERT INTO orders (vendor_id, note, created_by, created_at, away_made) VALUES (?,?,?,?,?)')
-        .run(vendorId, note, user, now(), away.on ? 1 : 0).lastInsertRowid;
+        .run(vendorId, note, user, now(), away.on && away.lock ? 1 : 0).lastInsertRowid;
       for (const l of keep) {
         const p = ledger.getProduct(Number(l.productId));
         if (!p) throw new Error('Unknown product in the order.');
@@ -196,7 +204,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
       }
     }
     const hard = flags.some((f) => f.hard);
-    const blocked = hard || (away.on && flags.length > 0) ? 1 : 0;
+    const blocked = hard ? 1 : 0;
     const needed = flags.length ? Math.max(1, Math.min(2, ownerCount())) : 1;
     db.prepare('UPDATE orders SET flags = ?, blocked = ?, approvals_needed = ? WHERE id = ?').run(JSON.stringify(flags), blocked, needed, orderId);
     return { flags, blocked: !!blocked, approvalsNeeded: needed };
@@ -211,7 +219,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
     if (!Number.isFinite(p) || p < 0) throw new Error('The boost must be a percentage like 25, 50 or 100 (0 removes it).');
     if (p > c.maxBoost) throw new Error(`The most you can boost an order is ${c.maxBoost}%.`);
     const away = getAway();
-    if (away.on && p > c.awayMaxBoost) throw new Error(`Away mode caps the boost at ${c.awayMaxBoost}%.`);
+    if (away.on && away.lock && p > c.awayMaxBoost) throw new Error(`Away mode caps the boost at ${c.awayMaxBoost}%.`);
     db.transaction(() => {
       for (const l of o.lines) {
         const base = l.base_units != null ? l.base_units : l.units;
@@ -262,7 +270,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
     if (!o) throw new Error('Order not found.');
     if (o.lines.length === 0) throw new Error('That order has no items.');
     const ev = evaluate(id);
-    if (ev && ev.blocked) throw new Error(`This order is blocked: ${ev.flags.map((f) => f.text).join(' ')}${getAway().on ? ' Away mode is on, so unusual orders cannot be sent. An owner can turn away mode off.' : ''}`);
+    if (ev && ev.blocked) throw new Error(`This order is blocked: ${ev.flags.map((f) => f.text).join(' ')}`);
     const r = db.prepare("UPDATE orders SET status = 'pending', requested_by = ?, requested_at = ?, first_approver = NULL, first_approved_at = NULL WHERE id = ? AND status = 'draft'").run(user, now(), id);
     if (!r.changes) throw new Error('Only a draft order can be sent for approval.');
     return getOrder(id);
@@ -654,7 +662,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
   return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf,
     latestConfirmation, saveConfirmation, expectedLines, receiveDelivery, listIssues, resolveIssue, claimText, recentDelivery,
     verifyConfirmation, confirmationProblems, confirmationState, getFollowup, listFollowups, followupOwnerText, followupEmail, resolveFollowup, followupOutcomeText, followupCode,
-    awaitingConfirmation, raiseNoConfirmation, getAway, setAway, applyBoost, evaluate, cfg, SAFETY, MIN_HISTORY_DAYS };
+    awaitingConfirmation, raiseNoConfirmation, getAway, setAway, routedOwnerIds, applyBoost, evaluate, cfg, SAFETY, MIN_HISTORY_DAYS };
 }
 
 module.exports = { makeOrders };

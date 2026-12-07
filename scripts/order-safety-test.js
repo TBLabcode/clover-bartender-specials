@@ -62,26 +62,31 @@ const addHistory = (ledger, vid, coors, keg, n = 3) => { for (let i = 0; i < n; 
   try { hc.orders.requestApproval(hid, 'x'); ok(false, 'blocked order cannot go for approval'); } catch (e) { ok(/blocked/.test(e.message), 'a blocked order cannot even be sent for approval'); }
   delete process.env.ORDER_HARD_CAP_DOLLARS;
 
-  // ---- away mode ----
+  // ---- away mode: routing to the covering owner, optional lock ----
   const aw = fresh(); addHistory(aw.ledger, aw.vid, aw.coors, aw.keg); const A = aw.orders;
-  ok(!A.getAway().on, 'away mode starts off');
-  try { A.setAway(true, { user: 'Todd', until: '2020-01-01' }); ok(false, 'past return date refused'); } catch (e) { ok(/passed/.test(e.message), 'a return date in the past is refused'); }
-  A.setAway(true, { user: 'Todd', until: null }); ok(A.getAway().on && A.getAway().by === 'Todd', 'away mode turns on');
+  ok(!A.getAway().on && A.routedOwnerIds(['t', 'g']) === null, 'away mode starts off and everyone is texted');
+  try { A.setAway(true, { user: 'Todd' }); ok(false, 'needs a covering owner'); } catch (e) { ok(/cover for you/.test(e.message), 'away mode needs a covering owner'); }
+  try { A.setAway(true, { user: 'Todd', delegateId: 'g', until: '2020-01-01' }); ok(false, 'past return date refused'); } catch (e) { ok(/passed/.test(e.message), 'a return date in the past is refused'); }
+  A.setAway(true, { user: 'Todd', delegateId: 'g', delegateName: 'Glenn', copyMe: true, lock: true });
+  ok(A.getAway().on && A.getAway().delegateName === 'Glenn', 'away mode turns on with Glenn covering');
+  ok(JSON.stringify(A.routedOwnerIds(['t', 'g'])) === '["t","g"]', 'with "keep texting me" both owners are texted');
+  A.setAway(true, { user: 'Todd', delegateId: 'g', delegateName: 'Glenn', copyMe: false, lock: true });
+  ok(JSON.stringify(A.routedOwnerIds(['t', 'g'])) === '["g"]', 'without the copy only the covering owner is texted');
+  ok(A.routedOwnerIds(['t', 'x']) === null, 'if the covering owner no longer exists, fall back to texting everyone');
   const aid = A.createOrder({ vendorId: aw.vid, user: 'Partner', lines: [{ productId: aw.coors, units: 960 }, { productId: aw.keg, units: 20 }] });
   const ao = A.getOrder(aid);
-  ok(ao.lines.find((l) => l.product_id === aw.coors).units === 96 && ao.lines.find((l) => l.product_id === aw.keg).units === 2 && ao.away_made === 1, 'while away, typed quantities are ignored: the order is exactly the suggestion');
+  ok(ao.lines.find((l) => l.product_id === aw.coors).units === 96 && ao.lines.find((l) => l.product_id === aw.keg).units === 2 && ao.away_made === 1, 'locked: typed quantities are ignored, the order is exactly the suggestion');
   ok(ao.flagList.length === 0 && !ao.blocked, 'the suggestion itself goes through normally');
-  try { A.applyBoost(aid, 100); ok(false, 'boost over the away cap refused'); } catch (e) { ok(/caps the boost at 50/.test(e.message), 'away mode caps the boost at 50%'); }
-  A.applyBoost(aid, 50, { note: 'holiday' }); ok(A.getOrder(aid).boost_pct === 50, 'a small boost is still allowed while away');
-  // flagged while away -> blocked: make history much smaller than the suggestion
-  const aw2 = fresh(); const A2 = aw2.orders;
-  for (let i = 0; i < 3; i++) { const hid2 = aw2.ledger.db.prepare("INSERT INTO orders (vendor_id, status, created_at) VALUES (?, 'received', ?)").run(aw2.vid, Date.now() - (i + 1) * 86400000).lastInsertRowid; aw2.ledger.db.prepare('INSERT INTO order_lines (order_id, product_id, units, unit_cost_cents) VALUES (?,?,?,?)').run(hid2, aw2.coors, 24, 100); }
-  A2.setAway(true, { user: 'Todd' }); const bid = A2.createOrder({ vendorId: aw2.vid, user: 'x', lines: [{ productId: aw2.coors, units: 1 }] });
-  ok(A2.getOrder(bid).blocked === 1, 'while away, an order that looks unusual is blocked (no second-owner shortcut)');
-  const ba = await A2.approve(bid, 'Glenn'); ok(!ba.ok && /blocked/.test(ba.error), 'blocked order cannot be approved even by an owner');
-  A2.setAway(false); ok(!A2.getAway().on, 'away mode turns off');
-  // auto-expire
-  aw2.ledger.setSetting('away', JSON.stringify({ on: true, by: 'Todd', since: 1, until: '2020-01-01' })); ok(!A2.getAway().on, 'away mode ends by itself after the return date');
+  try { A.applyBoost(aid, 100); ok(false, 'boost over the lock cap refused'); } catch (e) { ok(/caps the boost at 50/.test(e.message), 'while locked the boost is capped at 50%'); }
+  A.applyBoost(aid, 50, { note: 'holiday' }); ok(A.getOrder(aid).boost_pct === 50, 'a small boost is still allowed while locked');
+  // unlocked: typed quantities allowed, unusual ones still need two owners (not blocked)
+  A.setAway(true, { user: 'Todd', delegateId: 'g', delegateName: 'Glenn', copyMe: true, lock: false });
+  const uid = A.createOrder({ vendorId: aw.vid, user: 'Glenn', lines: [{ productId: aw.coors, units: 960 }] });
+  const uo = A.getOrder(uid);
+  ok(uo.lines[0].units === 960 && uo.away_made === 0 && uo.flagList.length > 0 && uo.approvals_needed === 2 && !uo.blocked, 'unlocked: typed quantities are kept; a 10x order needs two owners (Todd must also say YES), not blocked');
+  A.applyBoost(uid, 100); ok(A.getOrder(uid).boost_pct === 100, 'unlocked: no away boost cap (normal 200% limit)');
+  A.setAway(false); ok(!A.getAway().on, 'away mode turns off');
+  aw.ledger.setSetting('away', JSON.stringify({ on: true, by: 'Todd', delegateId: 'g', since: 1, until: '2020-01-01' })); ok(!A.getAway().on, 'away mode ends by itself after the return date');
 
   console.log(fails ? `\n${fails} FAILED` : '\nall order-safety checks passed'); process.exit(fails ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

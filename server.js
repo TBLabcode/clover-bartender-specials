@@ -773,6 +773,18 @@ async function submitManualSpecial(req, res) {
 // Idle-item questions ("hasn't sold in 90 days, archive it?") use codes like
 // I12; "ALL" answers every open one. Returns the reply text, or null when
 // the code isn't an idle request so other reply types can take over.
+// Who should be texted about stock, orders and deliveries. Normally every owner; while away mode
+// is on, the covering owner (plus a copy to the others if the owner who left asked for that).
+let stockOrders = null;
+function stockOwnersToText(excludeId = null) {
+  const owners = db.getOwners();
+  const route = stockOrders ? stockOrders.routedOwnerIds(owners.map((o) => o.id)) : null;
+  return owners.filter((o) => o.id !== excludeId && (!route || route.includes(o.id)));
+}
+async function notifyStockOwners(text) {
+  const targets = stockOwnersToText();
+  return Promise.allSettled(targets.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+}
 let stockIdle = null;
 function handleIdleReply(owner, decision, code) {
   if (!stockIdle || !code) return null;
@@ -795,7 +807,6 @@ function handleIdleReply(owner, decision, code) {
 // Order approvals: "YES O12" approves (and emails the rep when the vendor takes
 // email orders), "NO O12" cancels. Returns the reply text, or null when the
 // code isn't an order code so other reply types can take over.
-let stockOrders = null;
 async function handleOrderReply(owner, decision, code) {
   if (!stockOrders || !code) return null;
   const m = code.match(/^o(\d+)$/i);
@@ -806,8 +817,7 @@ async function handleOrderReply(owner, decision, code) {
   const text = stockOrders.outcomeText(result, decision, owner.name);
   if (result.ok) {
     // Tell the other owners what happened; the replier gets it as the reply.
-    const others = db.getOwners().filter((o) => o.id !== owner.id);
-    await Promise.allSettled(others.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+    await Promise.allSettled(stockOwnersToText(owner.id).map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
   }
   return text;
 }
@@ -823,8 +833,7 @@ async function handleFollowupReply(owner, decision, code) {
   const result = await stockOrders.resolveFollowup(id, decision, owner.name);
   const text = stockOrders.followupOutcomeText(result, decision, owner.name);
   if (result.ok) {
-    const others = db.getOwners().filter((o) => o.id !== owner.id);
-    await Promise.allSettled(others.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+    await Promise.allSettled(stockOwnersToText(owner.id).map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
   }
   return text;
 }
@@ -2771,8 +2780,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       if (!before) return res.send(sms.shiftReplyTwiml('No matching order. Check the code in the text, e.g. BOOST O12 50.'));
       const o = stockOrders.applyBoost(id, Number(boostMatch[2]), { note: (boostMatch[3] || '').trim().slice(0, 80) || null, user: owner.name });
       const text = `${owner.name} boosted order O${id} (${o.vendor_name}) by +${o.boost_pct || 0}%${o.boost_note ? ` (${o.boost_note})` : ''}. Earlier approvals no longer count.\n${stockOrders.approvalText(o)}`;
-      const others = db.getOwners().filter((x) => x.id !== owner.id);
-      if (before.status === 'pending') await Promise.allSettled(others.map((x) => sms.sendShiftText(`+1${x.phone}`, text)));
+      if (before.status === 'pending') await Promise.allSettled(stockOwnersToText(owner.id).map((x) => sms.sendShiftText(`+1${x.phone}`, text)));
       return res.send(sms.shiftReplyTwiml(before.status === 'pending' ? text : `Boost applied to draft O${id}: now ${o.lines.length} items, about $${(o.totalCents / 100).toFixed(2)}.`));
     } catch (err) { return res.send(sms.shiftReplyTwiml(err.message)); }
   }
@@ -2920,12 +2928,13 @@ if (LEDGER_ENABLED) {
   stockOrders = require('./src/orders').makeOrders(stockLedger, { mailer: require('./src/mailer'), venueName: VENUE_NAME, ownerCount: () => db.getOwners().length });
   stockInbox = require('./src/inbox').makeInbox(stockLedger, {
     orders: stockOrders, receipt, prepareImage: prepareReceiptImage,
-    notifyOwners: (text) => sms.notifyOwnersShift(text), venueName: VENUE_NAME,
+    notifyOwners: notifyStockOwners, venueName: VENUE_NAME,
     baseUrl: process.env.PUBLIC_BASE_URL || '', dataDir: require('path').dirname(process.env.INVENTORY_DB_PATH || require('path').join(__dirname, 'data', 'inventory.sqlite')),
   });
   require('./src/stock-routes').mount(app, {
     ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders, inbox: stockInbox,
-    notifyOwners: (text) => sms.notifyOwnersShift(text),
+    notifyOwners: notifyStockOwners, notifyAllOwners: (text) => sms.notifyOwnersShift(text),
+    listOwners: () => db.getOwners().map((o) => ({ id: o.id, name: o.name })),
     venueName: VENUE_NAME,
     registerIdleJob: (fn) => { runIdleCheck = fn; },
     requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage,

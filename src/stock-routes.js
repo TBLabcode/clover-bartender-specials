@@ -113,7 +113,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 // ---------- mount ----------
 
 function mount(app, deps) {
-  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null } = deps;
+  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null, listOwners = () => [] } = deps;
   const orders = deps.orders || makeOrders(ledger, { venueName });
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
@@ -682,7 +682,7 @@ ${actorNavHtml(req.actor)}
     const vendorBlocks = sug.vendors.map((v) => {
       const rows = v.lines.map((l) => `<tr>
         <td>${esc(l.name)}<div class="muted" style="font-size:12px">${r1(l.stockUnits)} on hand${l.onOrderUnits ? ` + ${r1(l.onOrderUnits)} ordered` : ''} · target ${r1(l.targetUnits)}${l.basis === 'par' ? ' (par)' : ''}${l.weeklyUsageUnits ? ` · sells ${r1(l.weeklyUsageUnits)}/wk` : ''}</div></td>
-        <td class="num"><input class="qty" style="width:84px" type="number" min="0" step="1" name="units" value="${l.units}" ${away.on ? 'readonly' : ''} />
+        <td class="num"><input class="qty" style="width:84px" type="number" min="0" step="1" name="units" value="${l.units}" ${away.on && away.lock ? 'readonly' : ''} />
           <input type="hidden" name="pid" value="${l.productId}" /><div class="muted" style="font-size:12px">${l.cases ? `${l.cases} cs` : esc(l.unitLabel)}</div></td>
         <td class="num hide-sm">${money(l.lineCents)}</td></tr>`).join('');
       return `<form method="POST" action="/stock/orders/create" style="margin:18px 0">
@@ -702,14 +702,19 @@ ${actorNavHtml(req.actor)}
       : `Only ${sug.historyDays} day${sug.historyDays === 1 ? '' : 's'} of sales imported, so only products with a weekly par are suggested. <a href="/stock/sales">Import sales</a> to unlock the rest.`;
     page(req, res, 'Weekly orders', `
       ${banner(req)}
-      ${away.on ? `<div class="error-banner"><strong>Away mode is ON</strong> (turned on by ${esc(away.by || 'an owner')}${away.until ? `, until ${esc(away.until)}` : ''}). Orders can only be the app's own suggestion${orders.cfg().awayMaxBoost ? `, with at most a +${orders.cfg().awayMaxBoost}% boost` : ''}, and anything unusual is blocked.
+      ${away.on ? `<div class="error-banner"><strong>Away mode is ON</strong>: ${esc(away.by || 'an owner')} is away${away.until ? ` until ${esc(away.until)}` : ''}. Texts about orders, deliveries and confirmations go to <strong>${esc(away.delegateName || 'the covering owner')}</strong>${away.copyMe ? ` (copied to the other owner${listOwners().length > 2 ? 's' : ''})` : ' only'}.
+        ${away.lock ? `Orders are locked to the app's suggestion${orders.cfg().awayMaxBoost ? ` (boost up to +${orders.cfg().awayMaxBoost}%)` : ''}.` : ''}
         ${req.actor.isOwner ? `<form method="POST" action="/stock/orders/away" style="display:inline"><input type="hidden" name="on" value="0" /><button type="submit" class="secondary-btn">Turn away mode off</button></form>` : ''}</div>`
-        : (req.actor.isOwner ? `<details><summary>Going away? Lock ordering down</summary>
-          <form method="POST" action="/stock/orders/away" class="row-form"><input type="hidden" name="on" value="1" />
-            <label>Back on <input name="until" type="date" /></label> <span class="muted">(leave empty to stay on until you turn it off)</span>
-            <button type="submit">Turn on away mode</button></form>
-          <p class="muted">While it is on, nobody can type their own quantities: an order is whatever the app suggests (at most a small boost), and anything that looks unusual is blocked instead of sent.</p></details>` : '')}
-      <p class="subtitle">${basis} Suggestions aim to cover a week plus delivery time, counting what is already on order. ${away.on ? 'Quantities are locked while away mode is on.' : 'Change any number, then save a draft.'}</p>
+        : (req.actor.isOwner ? `<details><summary>Going away? Hand things to another owner</summary>
+          <form method="POST" action="/stock/orders/away">
+            <div class="row-form"><label>Who covers for you? <select name="delegateId">${listOwners().filter((o) => o.name !== req.actor.name).map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('')}</select></label>
+              <label>Back on <input name="until" type="date" /></label></div>
+            <label style="display:block;margin:6px 0"><input type="checkbox" name="copyMe" value="1" checked /> Keep texting me too (I am reachable)</label>
+            <label style="display:block;margin:6px 0"><input type="checkbox" name="lock" value="1" checked /> Lock orders to the app's suggestion (nobody can type their own quantities)</label>
+            <input type="hidden" name="on" value="1" /><button type="submit">Turn on away mode</button>
+            <p class="muted">Order approvals, delivery problems, confirmation warnings and vendor follow-ups are texted to the person covering. Unusual orders still need two owners, so you are asked before anything big goes out. Leave the date empty to stay on until you turn it off.</p>
+          </form></details>` : '')}
+      <p class="subtitle">${basis} Suggestions aim to cover a week plus delivery time, counting what is already on order. ${away.on && away.lock ? 'Quantities are locked while away mode is on.' : 'Change any number, then save a draft.'}</p>
       ${vendorBlocks || (sug.noVendor.length ? '' : '<p class="subtitle">Nothing needs ordering right now.</p>')}
       ${noVendorHtml}
       ${sug.needsPar && !sug.usingSales ? `<p class="muted">${sug.needsPar} products have no par and no sales history yet.</p>` : ''}
@@ -767,16 +772,20 @@ ${actorNavHtml(req.actor)}
     bounce(res, `/stock/orders/${id}`, result.sent ? 'ok' : 'error', result.sent ? `Emailed to ${result.order.rep_email}.` : (result.error || 'Not sent.'));
   });
 
-  // Owner-only: lock ordering down while away.
+  // Owner-only: hand things to another owner while away.
   app.post('/stock/orders/away', inv, async (req, res) => {
     if (!req.actor.isOwner) return bounce(res, '/stock/orders', 'error', 'Only an owner can change away mode.');
     try {
       const on = req.body.on === '1';
-      const a = orders.setAway(on, { user: req.actor.name, until: String(req.body.until || '').trim() || null });
-      const text = on ? `${venueName ? `${venueName}: ` : ''}Away mode is ON (set by ${req.actor.name}${a.until ? `, until ${a.until}` : ''}). Orders can only be the app's suggestion and unusual ones are blocked.`
-        : `${venueName ? `${venueName}: ` : ''}Away mode is OFF (${req.actor.name}).`;
-      if (notifyOwners) await Promise.resolve(notifyOwners(text)).catch(() => {});
-      bounce(res, '/stock/orders', 'ok', on ? 'Away mode is on.' : 'Away mode is off.');
+      const delegate = listOwners().find((o) => String(o.id) === String(req.body.delegateId));
+      const a = orders.setAway(on, { user: req.actor.name, until: String(req.body.until || '').trim() || null,
+        delegateId: delegate ? delegate.id : null, delegateName: delegate ? delegate.name : null, copyMe: req.body.copyMe === '1', lock: req.body.lock === '1' });
+      const text = on ? `${venueName ? `${venueName}: ` : ''}${req.actor.name} is away${a.until ? ` until ${a.until}` : ''}. ${a.delegateName} is covering: order approvals, delivery problems and vendor follow-ups go to ${a.delegateName}${a.copyMe ? ` (copied to the other owners)` : ''}.${a.lock ? ' Orders are locked to the app suggestion.' : ''} Unusual orders still need two owners.`
+        : `${venueName ? `${venueName}: ` : ''}Away mode is off (${req.actor.name}). Texts go to all owners again.`;
+      // Everyone hears about the switch, whatever the routing was.
+      if (deps.notifyAllOwners) await Promise.resolve(deps.notifyAllOwners(text)).catch(() => {});
+      else if (notifyOwners) await Promise.resolve(notifyOwners(text)).catch(() => {});
+      bounce(res, '/stock/orders', 'ok', on ? `Away mode is on. ${a.delegateName} is covering.` : 'Away mode is off.');
     } catch (err) { bounce(res, '/stock/orders', 'error', err.message); }
   });
   // Owner-only: a heavy weekend adds a percentage to every line. A waiting order is re-sent for approval.
@@ -829,7 +838,7 @@ ${actorNavHtml(req.actor)}
       ${banner(req)}
       <p class="subtitle">Status: <strong>${esc(o.status)}</strong> · ${o.lines.length} items · about ${money(o.totalCents)}${o.unknownCost ? ` (+${o.unknownCost} with no cost)` : ''} · saved by ${esc(o.created_by || '')}</p>
       ${o.boost_pct ? `<p class="subtitle"><strong>Heavy weekend +${o.boost_pct}%</strong>${o.boost_note ? ` (${esc(o.boost_note)})` : ''}. Normal quantities are shown under each line.</p>` : ''}
-      ${o.away_made ? '<p class="muted">Built while away mode was on: quantities are the app suggestion.</p>' : ''}
+      ${o.away_made ? '<p class="muted">Built while away mode was locking quantities to the app suggestion.</p>' : ''}
       ${o.blocked ? `<div class="error-banner"><strong>Blocked.</strong> ${o.flagList.map((f) => esc(f.text)).join(' ')} This order cannot be approved.</div>`
         : (o.flagList.length ? `<div class="error-banner"><strong>This looks unusual:</strong> ${o.flagList.map((f) => esc(f.text)).join(' ')}${o.approvals_needed > 1 ? ` It needs two different owners to approve${o.first_approver ? ` (${esc(o.first_approver)} has approved, one more needed)` : ''}.` : ''}</div>` : '')}
       <table class="stock"><tr><th>Product</th><th class="num">Qty</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
