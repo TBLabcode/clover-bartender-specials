@@ -1026,6 +1026,15 @@ ${actorNavHtml(req.actor)}
         const ids = arr('productId'); const units = arr('units'); const raw = arr('rawName'); const codes = arr('code');
         const rows = ids.map((pid, i) => ({ productId: pid, units: units[i], rawName: raw[i], code: codes[i] }));
         const out = await inbox.confirmReview(id, { orderId: Number(b.orderId), rows, number: String(b.number || '').trim() || null, user: req.actor.name });
+        // Safeguard: the email's own extracted lines are the baseline.
+        let baseline = null; let vendorName = '';
+        try {
+          const em = inbox.getEmail(id);
+          const extracted = JSON.parse((em && em.extracted) || '[]');
+          baseline = { lines: extracted.map((l) => ({ name: l.displayName || l.name, units: Number(l.count), unitCostCents: null })) };
+          vendorName = em && em.vendor_id && ledger.getVendor(em.vendor_id) ? ledger.getVendor(em.vendor_id).name : '';
+        } catch (e) { baseline = null; }
+        await reportConfirmationChanges(req, { baseline, ids, units, vendor: vendorName, kind: 'email' });
         bounce(res, `/stock/orders/${out.order.id}`, out.check.ok ? 'ok' : 'error', out.check.ok ? 'Confirmation saved. It matches the order.' : `Confirmation saved, but ${out.check.missing.length} item${out.check.missing.length === 1 ? ' is' : 's are'} missing or short.`);
       } catch (err) { bounce(res, `/stock/inbox/${id}`, 'error', err.message); }
     });
@@ -1295,6 +1304,31 @@ ${actorNavHtml(req.actor)}
   }
   if (deps.registerIdleJob) deps.registerIdleJob(runIdleCheck);
 
+  // Safeguard shared by the order-confirmation screens: compare the confirmed
+  // quantities with what the document said and text the owners about any
+  // change. Owners' own edits aren't flagged, and a failure here never blocks
+  // saving the confirmation.
+  async function reportConfirmationChanges(req, { baseline, ids, units, vendor, kind }) {
+    try {
+      if (req.actor.isOwner || !notifyOwners) return;
+      const products = ledger.listProducts();
+      const rows = ids.map((id, i) => ({
+        skipped: !id,
+        name: (products.find((p) => p.id === Number(id)) || {}).name || '',
+        units: Number(units[i]),
+        unitCostCents: null,
+      }));
+      const changes = baseline ? findStockInvoiceChanges(baseline, rows) : null;
+      if (changes === null || changes.length) {
+        const alertText = formatStockInvoiceAlert(req.actor.name, vendor, changes, kind);
+        console.warn(`[inventory] ${alertText.replace(/\n/g, ' | ')}`);
+        await Promise.resolve(notifyOwners(alertText)).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Confirmation check failed:', err.message);
+    }
+  }
+
   // ----- Order confirmations and delivery checks -----
   const orderLive = (o) => o && ['approved', 'placed'].includes(o.status);
 
@@ -1312,6 +1346,14 @@ ${actorNavHtml(req.actor)}
         token = crypto.randomBytes(8).toString('hex');
         fs.writeFileSync(path.join(INVOICE_DIR, `${token}.jpg`), buffer);
       } else lines = await receipt.extractReceiptLines(null, null, { ledger: true, confirmation: true, text: pasted });
+      // What the confirmation says, kept server-side so any change made on the
+      // review screen can be reported to the owners.
+      const checkToken = crypto.randomBytes(8).toString('hex');
+      fs.mkdirSync(INVOICE_DIR, { recursive: true });
+      fs.writeFileSync(path.join(INVOICE_DIR, `${checkToken}.json`), JSON.stringify({
+        uploadedBy: req.actor.name,
+        lines: lines.map((l) => ({ name: l.displayName || l.name, units: Number(l.count), unitCostCents: null })),
+      }));
       const products = ledger.listProducts();
       const onOrder = new Set(o.lines.map((l) => l.product_id));
       const options = (sel) => `<option value="">— skip this line —</option>` + products.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}${onOrder.has(p.id) ? ' (on this order)' : ''}</option>`).join('');
@@ -1325,9 +1367,10 @@ ${actorNavHtml(req.actor)}
             <label>Confirmed <input name="units" type="number" step="0.01" min="0" value="${line.count}" class="qty" /></label></div></div>`;
       }).join('');
       page(req, res, 'Review confirmation', `
-        <p class="subtitle">Match each line to a product and check the quantity. Lines the vendor left off simply do not appear, and the delivery check will show them as not confirmed.</p>
+        <p class="subtitle">Match each line to a product and check the quantity. Lines the vendor left off simply do not appear, and the delivery check will show them as not confirmed.${req.actor.isOwner ? '' : ' Any change you make to the confirmed amounts is reported to the owners.'}</p>
         <form method="POST" action="/stock/orders/${id}/confirmation/confirm">
           <input type="hidden" name="token" value="${token}" />
+          <input type="hidden" name="checkToken" value="${checkToken}" />
           <div class="row-form"><label>Confirmation # <input name="number" value="${esc((lines[0] || {}).invoiceNumber || '')}" /></label></div>
           ${rows || '<p class="error-banner">No product lines were found.</p>'}
           <button type="submit">Save confirmation</button>
@@ -1338,7 +1381,7 @@ ${actorNavHtml(req.actor)}
     }
   });
 
-  app.post('/stock/orders/:id/confirmation/confirm', inv, (req, res) => {
+  app.post('/stock/orders/:id/confirmation/confirm', inv, async (req, res) => {
     const id = Number(req.params.id); const b = req.body; const arr = (k) => [].concat(b[k] || []);
     const o = orders.getOrder(id);
     try {
@@ -1348,6 +1391,10 @@ ${actorNavHtml(req.actor)}
       const token = /^[a-f0-9]{16}$/.test(String(b.token || '')) ? String(b.token) : '';
       orders.saveConfirmation(id, { number: String(b.number || '').trim() || null, imagePath: token ? `invoices/${token}.jpg` : null, lines, user: req.actor.name });
       ids.forEach((pid, i) => { if (pid) { ledger.rememberAlias({ productId: Number(pid), vendorName: o.vendor_name, alias: codes[i] }); ledger.rememberAlias({ productId: Number(pid), vendorName: o.vendor_name, alias: raw[i] }); } });
+      let baseline = null;
+      const checkToken = /^[a-f0-9]{16}$/.test(String(b.checkToken || '')) ? String(b.checkToken) : '';
+      if (checkToken) { try { baseline = JSON.parse(fs.readFileSync(path.join(INVOICE_DIR, `${checkToken}.json`), 'utf8')); } catch (e) { baseline = null; } }
+      await reportConfirmationChanges(req, { baseline, ids, units, vendor: o.vendor_name, kind: 'confirmation' });
       bounce(res, `/stock/orders/${id}`, 'ok', 'Confirmation saved.');
     } catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
   });

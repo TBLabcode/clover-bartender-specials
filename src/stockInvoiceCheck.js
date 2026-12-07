@@ -36,27 +36,36 @@ function findStockInvoiceChanges(baseline, rows) {
 
 const MAX_LINES_IN_TEXT = 8;
 
-// `changes` null = the saved invoice reading wasn't found, so nothing could be checked.
-function formatStockInvoiceAlert(who, vendor, changes) {
+// What each kind of document is called in the text.
+const KINDS = {
+  invoice: { doc: 'invoice', verb: 'uploaded', label: 'invoice' },
+  confirmation: { doc: 'order confirmation', verb: 'uploaded', label: 'confirmation' },
+  email: { doc: 'order confirmation email', verb: 'reviewed', label: 'confirmation' },
+};
+
+// `changes` null = the saved reading wasn't found, so nothing could be checked.
+function formatStockInvoiceAlert(who, vendor, changes, kind = 'invoice') {
+  const k = KINDS[kind] || KINDS.invoice;
   const name = who || 'An employee';
-  const on = vendor ? `a ${vendor} invoice` : 'an invoice';
+  const article = vendor ? 'a' : (/^[aeiou]/.test(k.doc) ? 'an' : 'a');
+  const on = `${article} ${vendor ? `${vendor} ` : ''}${k.doc}`;
   if (changes === null) {
-    return `Inventory alert: ${name} entered ${on}, but the original invoice reading wasn't found, so the amounts couldn't be checked against it.`;
+    return `Inventory alert: ${name} entered ${on}, but the original ${k.label} reading wasn't found, so the amounts couldn't be checked against it.`;
   }
   const lines = changes.map((c) => {
-    if (c.left) return `${c.name}: invoice qty ${qty(c.invoiceUnits)}, left off (0)`;
+    if (c.left) return `${c.name}: ${k.label} qty ${qty(c.invoiceUnits)}, left off (0)`;
     const parts = [];
     if (c.unitsChanged) {
-      parts.push(`invoice qty ${qty(c.invoiceUnits)}, changed to ${Number.isFinite(c.units) ? qty(c.units) : 'blank'}`);
+      parts.push(`${k.label} qty ${qty(c.invoiceUnits)}, changed to ${Number.isFinite(c.units) ? qty(c.units) : 'blank'}`);
     }
     if (c.costChanged) {
-      parts.push(`invoice price ${money(c.invoiceCost)} each, changed to ${c.cost == null ? 'blank' : `${money(c.cost)} each`}`);
+      parts.push(`${k.label} price ${money(c.invoiceCost)} each, changed to ${c.cost == null ? 'blank' : `${money(c.cost)} each`}`);
     }
     return `${c.name}: ${parts.join('; ')}`;
   });
   const shown = lines.slice(0, MAX_LINES_IN_TEXT);
   if (lines.length > shown.length) shown.push(`+${lines.length - shown.length} more`);
-  return `Inventory alert: ${name} uploaded ${on} and changed amounts:\n${shown.join('\n')}`;
+  return `Inventory alert: ${name} ${k.verb} ${on} and changed amounts:\n${shown.join('\n')}`;
 }
 
 module.exports = { findStockInvoiceChanges, formatStockInvoiceAlert };
