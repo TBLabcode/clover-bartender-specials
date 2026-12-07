@@ -23,7 +23,13 @@ function makeIdle(ledger) {
     }
     const keptSince = nowMs - days * DAY;
     const items = [];
-    const sold = new Map(db.prepare(`SELECT product_id, MAX(last_sold_at) AS last, COUNT(*) AS linked FROM pos_items GROUP BY product_id`).all()
+    // Items that are recipes sell their ingredients, not their own placeholder product.
+    const sold = new Map(db.prepare(`SELECT product_id, MAX(last) AS last, SUM(linked) AS linked FROM (
+        SELECT product_id, MAX(last_sold_at) AS last, COUNT(*) AS linked FROM pos_items
+          WHERE id NOT IN (SELECT pos_item_id FROM pos_item_components) GROUP BY product_id
+        UNION ALL
+        SELECT c.product_id, MAX(pi.last_sold_at), COUNT(*) FROM pos_item_components c JOIN pos_items pi ON pi.id = c.pos_item_id GROUP BY c.product_id
+      ) GROUP BY product_id`).all()
       .map((r) => [r.product_id, r]));
     const blocked = new Set(db.prepare(`SELECT product_id FROM idle_requests
       WHERE status = 'pending' OR (status = 'kept' AND resolved_at > ?)`).all(keptSince).map((r) => r.product_id));

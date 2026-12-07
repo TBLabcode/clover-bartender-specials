@@ -140,7 +140,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/recipes', 'Recipes', 'recipes')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -331,13 +331,16 @@ ${actorNavHtml(req.actor)}
   app.get('/stock/products/:id', inv, (req, res) => {
     const p = ledger.getProduct(Number(req.params.id));
     if (!p) return bounce(res, '/stock/products', 'error', 'Product not found.');
-    const pos = ledger.listPosItems().filter((m) => m.product_id === p.id);
+    const recipeNames = new Set(ledger.listRecipes().map((r) => r.id));
+    const pos = ledger.listPosItems().filter((m) => m.product_id === p.id && !recipeNames.has(m.id));
+    const inRecipes = ledger.recipesUsing(p.id);
     page(req, res, p.name, `
       ${banner(req)}
       <p class="subtitle">On hand: ${esc(unitsText(ledger.stockOf(p.id), p))}</p>
       ${productForm(p, `/stock/products/${p.id}`, 'Save changes')}
       <h3>Toast items that use this product</h3>
       ${pos.length ? pos.map((m) => `<form method="POST" action="/stock/pos/${m.id}/delete" class="row-form"><span>${esc(m.toast_item_name)} <span class="muted">· ${m.servings_per_sale} serving${m.servings_per_sale === 1 ? '' : 's'} per sale</span></span><button type="submit" class="secondary-btn">Unlink</button></form>`).join('') : '<p class="subtitle">None linked yet, so sales will not reduce this product.</p>'}
+      ${inRecipes.length ? `<h3>Used in recipes</h3><p class="subtitle">${inRecipes.map((r) => `<a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a>`).join(', ')}</p>` : ''}
       <form method="POST" action="/stock/products/${p.id}/pos" class="row-form">
         <input name="toastItemName" placeholder="Toast item name, exactly as sold" required />
         <label>Servings per sale <input name="servingsPerSale" type="number" step="0.01" min="0.01" value="1" class="qty" /></label>
@@ -972,6 +975,85 @@ ${actorNavHtml(req.actor)}
       catch (err) { bounce(res, `/stock/inbox/${req.params.id}`, 'error', err.message); }
     });
   }
+
+  // ----- Recipes: menu items made of several products (bombs, cocktails) -----
+  const LIKELY_RECIPE = /bomb|shot\b|spritz|mimosa|bloody|russian|long island|green tea|baby guinness|nip\b|upside|gatorade|margarita|mule|punch|cocktail|sour\b|old fashioned|mojito|martini|daiquiri|cosmo/i;
+  const OZ_PER_SERVING = { liquor: 1.5, draft: 19.2 };
+  // "1 oz" of a liquor is 1/1.5 of a serving; a draft pour is a fraction of a 19.2 oz pint. Others are counted in servings.
+  function toServings(product, amount, unit) {
+    const n = Number(amount);
+    if (!(n > 0)) throw new Error('Every ingredient needs an amount greater than zero.');
+    if (unit !== 'oz') return n;
+    const per = OZ_PER_SERVING[product.category];
+    if (!per) throw new Error(`${product.name} is counted in servings (or bottles), not ounces. Switch the unit to "servings".`);
+    return n / per;
+  }
+  const ozText = (part) => { const per = OZ_PER_SERVING[part.category]; return per ? `${r1(part.servings * per)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
+
+  app.get('/stock/recipes', inv, (req, res) => {
+    const recipes = ledger.listRecipes();
+    const has = new Set(recipes.map((r) => r.toast_item_name.toLowerCase()));
+    const likely = ledger.listPosItems().filter((m) => LIKELY_RECIPE.test(m.toast_item_name) && !has.has(m.toast_item_name.toLowerCase()));
+    const all = ledger.listPosItems().filter((m) => !has.has(m.toast_item_name.toLowerCase()));
+    const rows = recipes.map((r) => `<tr><td><a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a></td>
+      <td class="muted">${r.parts.map(ozText).join(' + ')}</td></tr>`).join('');
+    page(req, res, 'Recipes', `
+      ${banner(req)}
+      <p class="subtitle">Some menu items use more than one product: a bomb is a shot of one thing plus a splash of another. Give each one a recipe and every sale depletes each ingredient. Anything without a recipe depletes only the single product it is linked to. Mixers you do not track (Red Bull, soda, juice) can simply be left out.</p>
+      ${likely.length ? `<h3>Probably need a recipe (${likely.length})</h3>
+        <p class="subtitle">Picked by name. Until each has a recipe, it depletes whatever single product it was linked to, which is probably wrong.</p>
+        <table class="stock">${likely.map((m) => `<tr><td>${esc(m.toast_item_name)}</td><td class="num"><a href="/stock/recipes/edit?item=${encodeURIComponent(m.toast_item_name)}">Add recipe</a></td></tr>`).join('')}</table>` : ''}
+      <h3>Recipes (${recipes.length})</h3>
+      ${rows ? `<table class="stock">${rows}</table>` : '<p class="subtitle">None yet.</p>'}
+      <h3>Add a recipe for another item</h3>
+      <form method="GET" action="/stock/recipes/edit" class="row-form"><input name="item" list="posnames" placeholder="Menu item name" required style="min-width:220px" />
+        <datalist id="posnames">${all.map((m) => `<option value="${esc(m.toast_item_name)}"></option>`).join('')}</datalist><button type="submit">Start</button></form>`, { current: 'recipes' });
+  });
+
+  app.get('/stock/recipes/edit', inv, (req, res) => {
+    const name = String(req.query.item || '').trim();
+    if (!name) return bounce(res, '/stock/recipes', 'error', 'Pick a menu item.');
+    const item = ledger.listPosItems().find((m) => m.toast_item_name.toLowerCase() === name.toLowerCase());
+    const parts = item ? ledger.recipeParts(item.id) : [];
+    const products = ledger.listProducts().filter((p) => !(item && p.id === item.product_id && !parts.length && p.name.toLowerCase() === name.toLowerCase()));
+    const blank = Math.max(2, 5 - parts.length);
+    const rowsData = [...parts.map((c) => ({ pid: c.product_id, amt: OZ_PER_SERVING[c.category] ? r1(c.servings * OZ_PER_SERVING[c.category]) : r1(c.servings), unit: OZ_PER_SERVING[c.category] ? 'oz' : 'servings' })),
+      ...Array.from({ length: blank }, () => ({ pid: '', amt: '', unit: 'oz' }))];
+    const opts = (sel) => '<option value="">—</option>' + Object.keys(CATEGORY_LABELS).map((c) => {
+      const list = products.filter((p) => p.category === c); if (!list.length) return '';
+      return `<optgroup label="${esc(CATEGORY_LABELS[c])}">${list.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`;
+    }).join('');
+    const placeholder = item ? ledger.getProduct(item.product_id) : null;
+    page(req, res, `Recipe: ${name}`, `
+      ${banner(req)}
+      <p class="subtitle">What goes into one <strong>${esc(name)}</strong>. Liquor and draft can be entered in ounces (a standard pour is 1.5 oz); anything else in servings (a bottle of beer is 1 serving). Leave out ingredients you do not track.</p>
+      <form method="POST" action="/stock/recipes/save">
+        <input type="hidden" name="item" value="${esc(name)}" />
+        ${rowsData.map((r) => `<div class="row-form"><select name="productId">${opts(r.pid)}</select>
+          <input name="amount" type="number" step="0.01" min="0" class="qty" value="${r.amt}" placeholder="amount" />
+          <select name="unit"><option value="oz" ${r.unit === 'oz' ? 'selected' : ''}>oz</option><option value="servings" ${r.unit === 'servings' ? 'selected' : ''}>servings</option></select></div>`).join('')}
+        ${placeholder && !parts.length ? `<label style="display:block;margin:8px 0"><input type="checkbox" name="retire" value="1" checked /> Retire the placeholder product "${esc(placeholder.name)}" if nothing else uses it</label>` : ''}
+        <p><button type="submit">Save recipe</button>${parts.length ? ' <button type="submit" name="remove" value="1" class="danger" onclick="return confirm(\'Remove this recipe?\')">Remove recipe</button>' : ''}</p>
+      </form>
+      <p><a href="/stock/recipes">Back to recipes</a></p>`, { current: 'recipes' });
+  });
+
+  app.post('/stock/recipes/save', inv, (req, res) => {
+    const name = String(req.body.item || '').trim(); const b = req.body; const arr = (k) => [].concat(b[k] || []);
+    try {
+      if (b.remove) { ledger.setRecipe(name, []); return bounce(res, '/stock/recipes', 'ok', `Recipe for ${name} removed. It depletes its single linked product again.`); }
+      const ids = arr('productId'); const amts = arr('amount'); const units = arr('unit'); const parts = [];
+      ids.forEach((pid, i) => {
+        if (!pid) return;
+        const product = ledger.getProduct(Number(pid));
+        if (!product) throw new Error('Unknown ingredient.');
+        parts.push({ productId: product.id, servings: toServings(product, amts[i], units[i]) });
+      });
+      if (!parts.length) throw new Error('Add at least one ingredient (or use Remove recipe).');
+      const out = ledger.setRecipe(name, parts, { retirePlaceholder: b.retire === '1' });
+      bounce(res, '/stock/recipes', 'ok', `Recipe saved for ${name}.${out.retiredProduct ? ` The placeholder product "${out.retiredProduct}" was archived.` : ''}`);
+    } catch (err) { bounce(res, `/stock/recipes/edit?item=${encodeURIComponent(name)}`, 'error', err.message); }
+  });
 
   // ----- Idle items (nothing sold in 90 days) -----
   app.get('/stock/idle', inv, (req, res) => {

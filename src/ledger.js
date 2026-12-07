@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS pos_items (
   last_sold_at INTEGER
 );
 
+-- A menu item made of several products (a bomb = a shot of one thing + a splash of another). When a
+-- POS item has components, a sale depletes each component instead of the item's own product.
+CREATE TABLE IF NOT EXISTS pos_item_components (
+  id INTEGER PRIMARY KEY,
+  pos_item_id INTEGER NOT NULL REFERENCES pos_items(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  servings REAL NOT NULL,                       -- servings of the product used per sale
+  UNIQUE(pos_item_id, product_id)
+);
+
 -- invoice code / printed name -> product, so a vendor's abbreviations are learned once
 CREATE TABLE IF NOT EXISTS product_aliases (
   id INTEGER PRIMARY KEY,
@@ -446,6 +456,55 @@ function makeLedger(db) {
     JOIN products p ON p.id = pi.product_id ORDER BY lower(pi.toast_item_name)`).all();
   const unmapPosItem = (id) => db.prepare('DELETE FROM pos_items WHERE id = ?').run(id);
 
+  // ---------- recipes ----------
+  const recipeParts = (posItemId) => db.prepare(`SELECT c.id, c.product_id, c.servings, p.name AS product_name, p.category, p.servings_per_unit
+    FROM pos_item_components c JOIN products p ON p.id = c.product_id WHERE c.pos_item_id = ? ORDER BY c.id`).all(posItemId);
+  const listRecipes = () => db.prepare(`SELECT pi.id, pi.toast_item_name, pi.product_id FROM pos_items pi
+    WHERE EXISTS (SELECT 1 FROM pos_item_components c WHERE c.pos_item_id = pi.id) ORDER BY lower(pi.toast_item_name)`).all()
+    .map((r) => ({ ...r, parts: recipeParts(r.id) }));
+  const recipesUsing = (productId) => db.prepare(`SELECT pi.toast_item_name, c.servings FROM pos_item_components c JOIN pos_items pi ON pi.id = c.pos_item_id
+    WHERE c.product_id = ? ORDER BY lower(pi.toast_item_name)`).all(productId);
+
+  // Replaces the recipe for a menu item (creating the item link if it is new). parts: [{ productId, servings }].
+  // An empty list removes the recipe. Returns { posItemId, retiredProduct } where retiredProduct is the
+  // one-item placeholder product that was archived (only when retirePlaceholder is set and it is safe).
+  function setRecipe(toastItemName, parts, { retirePlaceholder = false } = {}) {
+    const name = String(toastItemName || '').trim();
+    if (!name) throw new Error('Pick the menu item this recipe is for.');
+    const clean = new Map();
+    for (const part of parts || []) {
+      const sv = Number(part.servings); const pid = Number(part.productId);
+      if (!pid) continue;
+      if (!(sv > 0)) throw new Error('Every ingredient needs an amount greater than zero.');
+      if (!getProduct(pid)) throw new Error('Unknown ingredient.');
+      clean.set(pid, (clean.get(pid) || 0) + sv);
+    }
+    return db.transaction(() => {
+      let item = db.prepare('SELECT * FROM pos_items WHERE toast_item_name = ?').get(name);
+      if (!clean.size) {
+        if (item) db.prepare('DELETE FROM pos_item_components WHERE pos_item_id = ?').run(item.id);
+        return { posItemId: item ? item.id : null, retiredProduct: null };
+      }
+      const first = [...clean.keys()][0];
+      if (!item) {
+        const id = db.prepare('INSERT INTO pos_items (toast_item_name, product_id, servings_per_sale) VALUES (?,?,1)').run(name, first).lastInsertRowid;
+        item = db.prepare('SELECT * FROM pos_items WHERE id = ?').get(id);
+      }
+      db.prepare('DELETE FROM pos_item_components WHERE pos_item_id = ?').run(item.id);
+      for (const [pid, sv] of clean) db.prepare('INSERT INTO pos_item_components (pos_item_id, product_id, servings) VALUES (?,?,?)').run(item.id, pid, Math.round(sv * 10000) / 10000);
+      let retired = null;
+      if (retirePlaceholder && !clean.has(item.product_id)) {
+        const ph = db.prepare('SELECT * FROM products WHERE id = ? AND archived_at IS NULL').get(item.product_id);
+        const others = db.prepare('SELECT COUNT(*) AS n FROM pos_items WHERE product_id = ? AND id <> ?').get(item.product_id, item.id).n
+          + db.prepare('SELECT COUNT(*) AS n FROM pos_item_components WHERE product_id = ?').get(item.product_id).n;
+        const hasStock = Math.abs(stockOf(item.product_id)) > 1e-9;
+        const hasInvoices = db.prepare("SELECT COUNT(*) AS n FROM movements WHERE product_id = ? AND type = 'receipt'").get(item.product_id).n > 0;
+        if (ph && !others && !hasStock && !hasInvoices) { archiveProduct(ph.id); retired = ph.name; }
+      }
+      return { posItemId: item.id, retiredProduct: retired };
+    })();
+  }
+
   const listInvoices = (limit = 50) => db.prepare('SELECT * FROM invoices ORDER BY id DESC LIMIT ?').all(limit);
   const getInvoice = (id) => db.prepare('SELECT * FROM invoices WHERE id = ?').get(id) || null;
 
@@ -635,15 +694,22 @@ function makeLedger(db) {
 
   const revived = new Set(); // names restored by the sales being applied right now
   function applyLine(lineId, item, qty, importId, ts, user) {
-    recordMovement({ productId: item.product_id, qty: -(qty * item.servings_per_sale), type: 'sale', refType: 'sales_import', refId: importId,
-      note: `${qty} x ${item.toast_item_name}`, user, ts });
+    // A recipe item depletes each of its ingredients; any other item depletes its own product.
+    const parts = db.prepare('SELECT product_id, servings FROM pos_item_components WHERE pos_item_id = ?').all(item.id);
+    const targets = parts.length ? parts.map((c) => ({ productId: c.product_id, servings: c.servings })) : [{ productId: item.product_id, servings: item.servings_per_sale }];
+    for (const t of targets) {
+      recordMovement({ productId: t.productId, qty: -(qty * t.servings), type: 'sale', refType: 'sales_import', refId: importId,
+        note: `${qty} x ${item.toast_item_name}${parts.length ? ' (recipe)' : ''}`, user, ts });
+    }
     db.prepare('UPDATE sales_import_lines SET applied = 1 WHERE id = ?').run(lineId);
     if (qty > 0) db.prepare('UPDATE pos_items SET last_sold_at = MAX(COALESCE(last_sold_at, 0), ?) WHERE id = ?').run(ts, item.id);
     // Sold again: an archived product comes back so it counts and orders again.
-    const prod = db.prepare('SELECT id, name, archived_at FROM products WHERE id = ?').get(item.product_id);
-    if (qty > 0 && prod && prod.archived_at) {
-      db.prepare('UPDATE products SET archived_at = NULL WHERE id = ?').run(prod.id);
-      revived.add(prod.name);
+    for (const t of targets) {
+      const prod = db.prepare('SELECT id, name, archived_at FROM products WHERE id = ?').get(t.productId);
+      if (qty > 0 && prod && prod.archived_at) {
+        db.prepare('UPDATE products SET archived_at = NULL WHERE id = ?').run(prod.id);
+        revived.add(prod.name);
+      }
     }
   }
 
@@ -678,7 +744,7 @@ function makeLedger(db) {
     if (db.prepare("SELECT 1 FROM counts WHERE status = 'finalized'").get()) throw new Error('A count has already been finalized, so the data can no longer be wiped. Archive items instead.');
     db.transaction(() => {
       for (const t of ['order_issues', 'order_confirmation_lines', 'order_confirmations', 'order_lines', 'orders', 'idle_requests', 'sales_import_lines', 'sales_imports',
-        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
+        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'pos_item_components', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
     })();
   }
 
@@ -721,7 +787,7 @@ function makeLedger(db) {
     upsertVendor, getVendor, updateVendor, setVendorProducts, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,
-    mapPosItem, listPosItems, unmapPosItem,
+    mapPosItem, listPosItems, unmapPosItem, setRecipe, listRecipes, recipeParts, recipesUsing,
     importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, resetBeforeCount, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
     receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
