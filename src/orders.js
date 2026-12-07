@@ -379,8 +379,147 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
     return `Hello ${v ? v.name : ''},\n\nThese items on our recent deliveries did not arrive as expected. Please credit our account:\n\n${parts.join('\n')}\n\nThank you,\n${venueName}`;
   }
 
+
+  // ---------- confirmation check: did the order really go through? ----------
+  // Compares what we asked for with what the vendor confirmed. Anything the vendor
+  // left off or cut back becomes a follow-up the owners can send to the rep with one reply.
+  const FOLLOWUP_KINDS = ['mismatch', 'no_confirmation'];
+  const followupCode = (id) => `F${id}`;
+
+  function getFollowup(id) {
+    const f = db.prepare(`SELECT f.*, o.vendor_id, o.placed_at, o.approved_at, v.name AS vendor_name, v.rep_email, v.account_number
+      FROM order_followups f JOIN orders o ON o.id = f.order_id JOIN vendors v ON v.id = o.vendor_id WHERE f.id = ?`).get(id);
+    if (!f) return null;
+    let detail = []; try { detail = f.detail ? JSON.parse(f.detail) : []; } catch (e) { detail = []; }
+    return { ...f, detail };
+  }
+  const listFollowups = ({ status = null, orderId = null, limit = 50 } = {}) => {
+    const where = []; const args = [];
+    if (status) { where.push('f.status = ?'); args.push(status); }
+    if (orderId) { where.push('f.order_id = ?'); args.push(orderId); }
+    return db.prepare(`SELECT f.id FROM order_followups f ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY f.id DESC LIMIT ?`)
+      .all(...args, limit).map((r) => getFollowup(r.id));
+  };
+
+  // Items the vendor cut or left off, plus things they added. Only the first kind is a problem.
+  function confirmationProblems(orderId) {
+    const rows = expectedLines(orderId).filter((r) => r.change);
+    const missing = rows.filter((r) => r.change === 'removed' || r.change === 'less')
+      .map((r) => ({ productId: r.productId, name: r.name, ordered: r.ordered, confirmed: r.confirmed, unitLabel: r.unitLabel }));
+    const extra = rows.filter((r) => r.change === 'more' || r.change === 'added')
+      .map((r) => ({ productId: r.productId, name: r.name, ordered: r.ordered, confirmed: r.confirmed, unitLabel: r.unitLabel }));
+    return { missing, extra };
+  }
+
+  // Runs after a confirmation is saved. Creates (at most one open) mismatch follow-up.
+  function verifyConfirmation(orderId) {
+    // A confirmation arrived, so any earlier "no confirmation yet" question is moot.
+    db.prepare("UPDATE order_followups SET status = 'dismissed', resolved_by = 'confirmation arrived', resolved_at = ? WHERE order_id = ? AND kind = 'no_confirmation' AND status IN ('pending','failed')").run(now(), orderId);
+    const { missing, extra } = confirmationProblems(orderId);
+    if (!missing.length) return { ok: true, missing, extra, followup: null };
+    const detail = JSON.stringify(missing);
+    const open = db.prepare("SELECT id FROM order_followups WHERE order_id = ? AND kind = 'mismatch' AND status IN ('pending','sending')").get(orderId);
+    if (open) {
+      db.prepare('UPDATE order_followups SET detail = ? WHERE id = ?').run(detail, open.id);
+      return { ok: false, missing, extra, followup: getFollowup(open.id), repeat: true };
+    }
+    const id = db.prepare("INSERT INTO order_followups (order_id, kind, detail, status, created_at) VALUES (?,?,?,'pending',?)").run(orderId, 'mismatch', detail, now()).lastInsertRowid;
+    return { ok: false, missing, extra, followup: getFollowup(id) };
+  }
+
+  const qtyWord = (n, label) => `${n} ${label || 'unit'}${Number(n) === 1 ? '' : 's'}`;
+
+  function followupOwnerText(f, link = '') {
+    const tag = `${venueName ? `${venueName}: ` : ''}${f.vendor_name} order ${codeOf(f.order_id)}`;
+    let body;
+    if (f.kind === 'no_confirmation') {
+      body = `${tag} has no confirmation yet (placed ${new Date(f.placed_at || f.approved_at || f.created_at).toISOString().slice(0, 10)}). It may not have gone through. Check DSDLink or the vendor's order page.`;
+    } else {
+      const lines = f.detail.slice(0, 8).map((d) => (d.confirmed ? `${d.name}: ordered ${d.ordered}, confirmed ${d.confirmed}` : `${d.name}: ordered ${d.ordered}, NOT on the confirmation`));
+      body = `${tag} confirmation is missing items:\n${lines.join('\n')}${f.detail.length > 8 ? `\n+${f.detail.length - 8} more` : ''}`;
+    }
+    const how = f.rep_email
+      ? `Reply YES ${followupCode(f.id)} to email ${f.rep_email} asking about it, or NO ${followupCode(f.id)} to ignore.`
+      : `No rep email is saved for ${f.vendor_name}, so contact them yourself.`;
+    return `${body}\n${link ? `Details: ${link}\n` : ''}${how}`;
+  }
+
+  function followupEmail(f) {
+    const placed = new Date(f.placed_at || f.approved_at || f.created_at).toISOString().slice(0, 10);
+    const lines = f.kind === 'no_confirmation'
+      ? [`We placed an order on ${placed}${f.account_number ? ` (account ${f.account_number})` : ''} and have not received a confirmation. Can you please check that it came through and send us a confirmation?`]
+      : [`We placed an order on ${placed}${f.account_number ? ` (account ${f.account_number})` : ''}. The confirmation we received is missing the following:`, '',
+        ...f.detail.map((d) => (d.confirmed ? `- ${d.name}: we ordered ${d.ordered}, the confirmation shows ${d.confirmed}` : `- ${d.name}: we ordered ${d.ordered}, not on the confirmation`)), '',
+        'Please let us know whether these are on the truck, out of stock, or need to be re-entered.'];
+    return {
+      to: f.rep_email, cc: process.env.ORDER_EMAIL_CC || '',
+      subject: `Question about our order of ${placed} - ${venueName || 'our bar'}`,
+      text: ['Hello,', '', ...lines, '', 'Thank you,', venueName || ''].join('\n'),
+    };
+  }
+
+  // Owner decision on a follow-up. YES emails the rep (only here, only after an owner says so).
+  async function resolveFollowup(id, decision, user = null) {
+    const f = getFollowup(id);
+    if (!f) return { ok: false, error: 'Follow-up not found.' };
+    if (decision === 'NO') {
+      const r = db.prepare("UPDATE order_followups SET status = 'dismissed', resolved_by = ?, resolved_at = ? WHERE id = ? AND status IN ('pending','failed')").run(user, now(), id);
+      if (!r.changes) return { ok: false, already: f.status, by: f.resolved_by, followup: f };
+      return { ok: true, followup: getFollowup(id), decision };
+    }
+    if (!f.rep_email) return { ok: false, error: `No rep email is saved for ${f.vendor_name}.`, followup: f };
+    if (!mailer) return { ok: false, error: 'Email is not available on this server.', followup: f };
+    const claim = db.prepare("UPDATE order_followups SET status = 'sending', resolved_by = ? WHERE id = ? AND status IN ('pending','failed')").run(user, id);
+    if (!claim.changes) return { ok: false, already: f.status, by: f.resolved_by, followup: f };
+    const res = await mailer.sendMail({ ...followupEmail(f), replyTo: process.env.ORDER_REPLY_TO || undefined });
+    if (!res.ok) {
+      db.prepare("UPDATE order_followups SET status = 'failed', error = ? WHERE id = ?").run(res.error, id);
+      return { ok: false, error: res.error, followup: getFollowup(id) };
+    }
+    db.prepare("UPDATE order_followups SET status = 'sent', resolved_by = ?, resolved_at = ?, error = NULL WHERE id = ?").run(user, now(), id);
+    return { ok: true, sent: true, followup: getFollowup(id), decision };
+  }
+  function followupOutcomeText(r, decision, who) {
+    if (r.already) return `Follow-up ${followupCode(r.followup.id)} was already ${r.already}${r.by ? ` by ${r.by}` : ''}.`;
+    if (!r.ok) return `Follow-up ${r.followup ? followupCode(r.followup.id) : ''}: ${r.error}`;
+    const f = r.followup;
+    return decision === 'NO' ? `Follow-up ${followupCode(f.id)} (${f.vendor_name}) dismissed by ${who}.` : `Emailed ${f.rep_email} about ${f.vendor_name} order ${codeOf(f.order_id)} (approved by ${who}).`;
+  }
+
+  // Placed orders that nobody has confirmed after a few hours. Each is reported once.
+  function awaitingConfirmation({ hours = 4, nowMs = now(), maxDays = 7 } = {}) {
+    return db.prepare(`SELECT o.id FROM orders o
+      WHERE o.status IN ('approved','placed') AND o.confirm_alerted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM order_confirmations c WHERE c.order_id = o.id)
+        AND COALESCE(o.placed_at, o.approved_at) IS NOT NULL
+        AND COALESCE(o.placed_at, o.approved_at) <= ? AND COALESCE(o.placed_at, o.approved_at) > ?
+      ORDER BY o.id`).all(nowMs - hours * 3600000, nowMs - maxDays * 86400000).map((r) => getOrder(r.id));
+  }
+  // Claims the alert (so two checks never text twice) and records the follow-up.
+  function raiseNoConfirmation(orderId) {
+    const r = db.prepare('UPDATE orders SET confirm_alerted_at = ? WHERE id = ? AND confirm_alerted_at IS NULL').run(now(), orderId);
+    if (!r.changes) return null;
+    const id = db.prepare("INSERT INTO order_followups (order_id, kind, detail, status, created_at) VALUES (?,?,?,'pending',?)").run(orderId, 'no_confirmation', '[]', now()).lastInsertRowid;
+    return getFollowup(id);
+  }
+
+  // One-word state for the order list / page.
+  function confirmationState(orderId) {
+    const o = db.prepare('SELECT status, placed_at, approved_at FROM orders WHERE id = ?').get(orderId);
+    if (!o || !['approved', 'placed', 'received'].includes(o.status)) return null;
+    const conf = db.prepare('SELECT id FROM order_confirmations WHERE order_id = ? LIMIT 1').get(orderId);
+    if (!conf) {
+      const since = o.placed_at || o.approved_at;
+      return { state: 'waiting', hours: since ? Math.floor((now() - since) / 3600000) : null };
+    }
+    const { missing } = confirmationProblems(orderId);
+    return missing.length ? { state: 'missing', count: missing.length } : { state: 'ok' };
+  }
+
   return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf,
-    latestConfirmation, saveConfirmation, expectedLines, receiveDelivery, listIssues, resolveIssue, claimText, recentDelivery, SAFETY, MIN_HISTORY_DAYS };
+    latestConfirmation, saveConfirmation, expectedLines, receiveDelivery, listIssues, resolveIssue, claimText, recentDelivery,
+    verifyConfirmation, confirmationProblems, confirmationState, getFollowup, listFollowups, followupOwnerText, followupEmail, resolveFollowup, followupOutcomeText, followupCode,
+    awaitingConfirmation, raiseNoConfirmation, SAFETY, MIN_HISTORY_DAYS };
 }
 
 module.exports = { makeOrders };

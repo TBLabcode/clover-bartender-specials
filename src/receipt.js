@@ -72,7 +72,9 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
           content: [
             opts.text
               ? { type: 'text', text: `The document, as pasted text:\n\n${String(opts.text).slice(0, 60000)}` }
-              : { type: 'image', source: { type: 'base64', media_type: mimeType, data: imageBuffer.toString('base64') } },
+              : opts.pdf
+                ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: opts.pdf.toString('base64') } }
+                : { type: 'image', source: { type: 'base64', media_type: mimeType, data: imageBuffer.toString('base64') } },
             {
               type: 'text',
               text:

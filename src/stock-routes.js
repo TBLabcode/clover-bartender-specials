@@ -113,7 +113,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 // ---------- mount ----------
 
 function mount(app, deps) {
-  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '' } = deps;
+  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null } = deps;
   const orders = deps.orders || makeOrders(ledger, { venueName });
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
@@ -140,7 +140,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -148,6 +148,13 @@ ${actorNavHtml(req.actor)}
   }
   const banner = (req) => (req.query.error ? `<div class="error-banner">${esc(req.query.error)}</div>` : '')
     + (req.query.ok ? `<p class="pos">${esc(req.query.ok)}</p>` : '');
+  // Small status tag for placed orders: has the vendor confirmed, and does it match?
+  const confBadge = (orderId) => {
+    const c = orders.confirmationState(orderId);
+    if (!c || c.state === 'ok') return c ? ' <span class="pos" title="Vendor confirmation matches the order">✓ confirmed</span>' : '';
+    if (c.state === 'missing') return ` <span class="neg">⚠ ${c.count} missing</span>`;
+    return c.hours != null && c.hours >= 4 ? ` <span class="neg">no confirmation (${c.hours}h)</span>` : ' <span class="muted">awaiting confirmation</span>';
+  };
   const bounce = (res, to, key, msg) => res.redirect(`${to}${to.includes('?') ? '&' : '?'}${key}=${encodeURIComponent(msg)}`);
 
   // ----- Stock on hand -----
@@ -689,7 +696,7 @@ ${actorNavHtml(req.actor)}
       <p class="subtitle"><a href="/stock/vendors">Assign them to a vendor</a> and they will join that vendor's order.</p>
       <table class="stock">${sug.noVendor.map((l) => `<tr><td><a href="/stock/products/${l.productId}">${esc(l.name)}</a></td><td class="num">${qtyText(l)}</td></tr>`).join('')}</table></details>` : '';
     const recent = orders.listOrders().map((o) => `<tr><td><a href="/stock/orders/${o.id}">#${o.id}</a></td><td>${esc(o.vendor_name)}</td><td class="num hide-sm">${o.line_count} items</td>
-      <td>${esc(o.status)}</td><td class="muted hide-sm">${esc(new Date(o.created_at).toISOString().slice(0, 10))}</td></tr>`).join('');
+      <td>${esc(o.status)}${confBadge(o.id)}</td><td class="muted hide-sm">${esc(new Date(o.created_at).toISOString().slice(0, 10))}</td></tr>`).join('');
     const basis = sug.usingSales ? `Based on ${sug.historyDays} days of sales.`
       : `Only ${sug.historyDays} day${sug.historyDays === 1 ? '' : 's'} of sales imported, so only products with a weekly par are suggested. <a href="/stock/sales">Import sales</a> to unlock the rest.`;
     page(req, res, 'Weekly orders', `
@@ -763,8 +770,16 @@ ${actorNavHtml(req.actor)}
     const conf = orders.latestConfirmation(o.id);
     const CH = { less: 'confirmed fewer', more: 'confirmed more', removed: 'NOT confirmed', added: 'added by vendor' };
     const diff = conf ? orders.expectedLines(o.id) : [];
+    const fus = orders.listFollowups({ orderId: o.id }).filter((f) => ['pending', 'failed', 'sending', 'sent'].includes(f.status));
+    const fuHtml = fus.map((f) => `<div class="error-banner" style="margin:8px 0">${f.kind === 'no_confirmation'
+      ? `No confirmation has come back for this order${f.placed_at ? ` (placed ${esc(new Date(f.placed_at).toISOString().slice(0, 16).replace('T', ' '))} UTC)` : ''}. It may not have gone through.`
+      : `The confirmation is missing: ${f.detail.map((d) => `${esc(d.name)} (ordered ${d.ordered}, ${d.confirmed ? `confirmed ${d.confirmed}` : 'not confirmed'})`).join('; ')}.`}
+      ${f.status === 'sent' ? `<br><strong>Emailed to ${esc(f.rep_email || '')}</strong>${f.resolved_by ? ` (approved by ${esc(f.resolved_by)})` : ''}.`
+        : (f.status === 'failed' ? `<br>Last try failed: ${esc(f.error || '')}` : '')}
+      ${f.status !== 'sent' && f.status !== 'sending' && req.actor.isOwner ? `<form method="POST" action="/stock/followups/${f.id}/yes" style="display:inline"><button type="submit">${f.rep_email ? `Email ${esc(f.rep_email)}` : 'No rep email saved'}</button></form> <form method="POST" action="/stock/followups/${f.id}/no" style="display:inline"><button type="submit" class="secondary-btn">Ignore</button></form>` : ''}</div>`).join('');
     const confirmHtml = live ? `
-      <h3>Vendor confirmation</h3>
+      <h3>Vendor confirmation${confBadge(o.id)}</h3>
+      ${fuHtml}
       ${conf ? `<p class="subtitle">Confirmation${conf.confirmation_number ? ` ${esc(conf.confirmation_number)}` : ''} recorded by ${esc(conf.created_by || '')}. ${diff.some((d) => d.change) ? 'It differs from what you ordered:' : 'It matches your order.'}</p>
         ${diff.some((d) => d.change) ? `<table class="stock"><tr><th>Product</th><th class="num">Ordered</th><th class="num">Confirmed</th><th></th></tr>${diff.filter((d) => d.change).map((d) => `<tr><td>${esc(d.name)}</td><td class="num">${d.ordered}</td><td class="num">${d.confirmed}</td><td class="neg">${CH[d.change]}</td></tr>`).join('')}</table>` : ''}` :
         `<p class="subtitle">${o.confirmation_trust === 'trusted' ? `${esc(o.vendor_name)}'s confirmations are normally right, so the delivery check expects what they confirm.` : `${esc(o.vendor_name)}'s confirmations can be wrong. Add it anyway to see what changed, and check every line at delivery.`}</p>`}
@@ -801,6 +816,111 @@ ${actorNavHtml(req.actor)}
   orderAction('placed', (id, who) => orders.markPlaced(id, who), 'Marked as placed.');
   orderAction('received', (id) => orders.markReceived(id), 'Marked as received.');
   orderAction('cancel', (id) => orders.cancelOrder(id), 'Order cancelled.');
+
+  // ----- Follow-ups to a rep (after an owner says yes) -----
+  const followupAction = (decision) => async (req, res) => {
+    const id = Number(req.params.id); const f = orders.getFollowup(id);
+    const back = f ? `/stock/orders/${f.order_id}` : '/stock/orders';
+    if (!req.actor.isOwner) return bounce(res, back, 'error', 'Only an owner can email a vendor rep from here.');
+    const r = await orders.resolveFollowup(id, decision, req.actor.name);
+    const text = orders.followupOutcomeText(r, decision, req.actor.name);
+    if (r.ok && notifyOwners) await Promise.resolve(notifyOwners(text)).catch(() => {});
+    bounce(res, back, r.ok ? 'ok' : 'error', text);
+  };
+  app.post('/stock/followups/:id/yes', inv, followupAction('YES'));
+  app.post('/stock/followups/:id/no', inv, followupAction('NO'));
+
+  // ----- Orders mailbox -----
+  if (inbox) {
+    const STATUS = { confirmed: ['✓ confirmed', 'pos'], needs_review: ['needs a look', 'neg'], unmatched_vendor: ['vendor unknown', 'neg'], no_order: ['no order to match', 'neg'], no_lines: ['nothing to read', 'muted'], ignored: ['ignored', 'muted'], error: ['error', 'neg'] };
+    app.get('/stock/inbox', inv, (req, res) => {
+      const st = inbox.status();
+      const rows = inbox.listEmails().map((e) => { const [label, cls] = STATUS[e.status] || [e.status, 'muted'];
+        return `<tr><td><a href="/stock/inbox/${e.id}">${esc(e.subject || '(no subject)')}</a><div class="muted" style="font-size:12px">${esc(e.from_addr || '')} · ${esc(new Date(e.received_at).toISOString().slice(0, 16).replace('T', ' '))} UTC${e.vendor_name ? ` · ${esc(e.vendor_name)}` : ''}${e.order_id ? ` · <a href="/stock/orders/${e.order_id}">order #${e.order_id}</a>` : ''}</div></td>
+        <td class="${cls}">${label}<div class="muted" style="font-size:12px">${esc(e.detail || '')}</div></td></tr>`; }).join('');
+      const senders = inbox.listSenders();
+      const vendors = ledger.listVendors();
+      page(req, res, 'Orders mailbox', `
+        ${banner(req)}
+        <p class="subtitle">Vendors (and DSDLink) send their order confirmations to one mailbox. Each one is read, matched to your order, and checked: anything left off the confirmation is texted to the owners, who can reply YES to email the rep.</p>
+        ${st.configured ? `<p class="subtitle">${st.lastPoll ? (st.lastPoll.error ? `<span class="neg">Last check failed: ${esc(st.lastPoll.error)}</span>` : `Last checked ${esc(new Date(st.lastPoll.at).toISOString().slice(11, 16))} UTC, ${st.lastPoll.count} new.`) : 'Checks every few minutes.'}</p>
+          <form method="POST" action="/stock/inbox/poll"><button type="submit">Check the mailbox now</button></form>`
+          : '<div class="error-banner">The mailbox is not connected yet. Set IMAP_HOST, IMAP_USER and IMAP_PASS on the server (see setup steps).</div>'}
+        <h3>Emails</h3>
+        ${rows ? `<table class="stock">${rows}</table>` : '<p class="subtitle">Nothing has arrived yet.</p>'}
+        <h3>Who is who</h3>
+        <p class="subtitle">Learned automatically from the first confirmation. Add one by hand if you like (an address like rep@vendor.com).</p>
+        ${senders.length ? `<table class="stock">${senders.map((x) => `<tr><td>${esc(x.sender)}</td><td>${esc(x.vendor_name)}</td><td class="num"><form method="POST" action="/stock/inbox/senders/remove" style="display:inline"><input type="hidden" name="sender" value="${esc(x.sender)}" /><button type="submit" class="secondary-btn">Remove</button></form></td></tr>`).join('')}</table>` : ''}
+        <form method="POST" action="/stock/inbox/senders" class="row-form"><input name="sender" placeholder="rep@vendor.com" required />
+          <select name="vendorId">${vendors.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select><button type="submit">Add</button></form>`, { current: 'inbox' });
+    });
+    app.post('/stock/inbox/poll', inv, async (req, res) => {
+      const r = await inbox.pollOnce();
+      bounce(res, '/stock/inbox', r.ok ? 'ok' : 'error', r.ok ? `Checked: ${(r.results || []).length} new email${(r.results || []).length === 1 ? '' : 's'}.` : r.error);
+    });
+    app.post('/stock/inbox/senders', inv, (req, res) => {
+      try { inbox.setSender(req.body.sender, Number(req.body.vendorId)); bounce(res, '/stock/inbox', 'ok', 'Saved.'); }
+      catch (err) { bounce(res, '/stock/inbox', 'error', err.message); }
+    });
+    app.post('/stock/inbox/senders/remove', inv, (req, res) => { inbox.removeSender(req.body.sender); bounce(res, '/stock/inbox', 'ok', 'Removed.'); });
+
+    app.get('/stock/inbox/:id', inv, (req, res) => {
+      const e = inbox.getEmail(Number(req.params.id));
+      if (!e) return bounce(res, '/stock/inbox', 'error', 'Email not found.');
+      let lines = []; try { lines = e.extracted ? JSON.parse(e.extracted) : []; } catch (err) { lines = []; }
+      const vendors = ledger.listVendors();
+      const live = db_liveOrders(e.vendor_id);
+      const products = ledger.listProducts();
+      const [label, cls] = STATUS[e.status] || [e.status, 'muted'];
+      const vendor = e.vendor_id ? ledger.getVendor(e.vendor_id) : null;
+      const order = e.order_id ? orders.getOrder(e.order_id) : null;
+      const matches = lines.length ? inbox.matchLines(lines, vendor, order) : { matched: [], unmatched: [] };
+      const options = (sel) => '<option value="">— skip this line —</option>' + products.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+      const rows = lines.map((line) => {
+        const lookup = line.displayName || line.name;
+        const known = (vendor && (ledger.findByAlias(vendor.name, line.code) || ledger.findByAlias(vendor.name, line.name))) || bestProductMatch(lookup, order ? order.lines.map((l) => ({ id: l.product_id, name: l.name })) : products) || bestProductMatch(lookup, products);
+        return `<div style="border-top:1px solid rgba(128,128,128,.3);padding:10px 0"><div class="muted">${esc(line.name)}${line.code ? ` · code ${esc(line.code)}` : ''}</div>
+          <input type="hidden" name="rawName" value="${esc(line.name)}" /><input type="hidden" name="code" value="${esc(line.code || '')}" />
+          <div class="row-form"><select name="productId">${options(known ? known.id : '')}</select>
+            <label>Confirmed <input name="units" type="number" step="0.01" min="0" value="${esc(String(line.count))}" class="qty" /></label></div></div>`;
+      }).join('');
+      page(req, res, 'Orders mailbox email', `
+        ${banner(req)}
+        <p><strong>${esc(e.subject || '(no subject)')}</strong><br><span class="muted">${esc(e.from_addr || '')} · ${esc(new Date(e.received_at).toISOString().slice(0, 16).replace('T', ' '))} UTC</span></p>
+        <p class="${cls}">${label}${e.detail ? `: ${esc(e.detail)}` : ''}</p>
+        ${e.status === 'confirmed' ? `<p><a href="/stock/orders/${e.order_id}">Open order #${e.order_id}</a></p>` : `
+        ${!e.vendor_id ? `<form method="POST" action="/stock/inbox/${e.id}/vendor" class="row-form"><label>Which vendor sent this? <select name="vendorId">${vendors.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select></label><button type="submit">Save vendor</button></form>` : ''}
+        ${lines.length ? `<form method="POST" action="/stock/inbox/${e.id}/confirm">
+          <div class="row-form"><label>Which order does this confirm? <select name="orderId">${live.map((o) => `<option value="${o.id}" ${o.id === e.order_id ? 'selected' : ''}>#${o.id} · ${esc(o.vendor_name)} · ${o.line_count} items</option>`).join('')}</select></label>
+            <label>Confirmation # <input name="number" value="${esc((lines[0] || {}).invoiceNumber || '')}" /></label></div>
+          <p class="subtitle">Match each line to a product. Lines the vendor left off simply do not appear, and the order page will show them as missing.</p>
+          ${rows}<p><button type="submit">Save confirmation</button></p></form>` : ''}
+        <form method="POST" action="/stock/inbox/${e.id}/retry" style="display:inline"><button type="submit" class="secondary-btn">Read it again</button></form>
+        <form method="POST" action="/stock/inbox/${e.id}/ignore" style="display:inline"><button type="submit" class="secondary-btn">Ignore this email</button></form>`}
+        <p><a href="/stock/inbox">Back to the mailbox</a></p>`, { current: 'inbox' });
+    });
+    function db_liveOrders(vendorId) {
+      return orders.listOrders(60).filter((o) => ['approved', 'placed'].includes(o.status) && (!vendorId || o.vendor_id === vendorId));
+    }
+    app.post('/stock/inbox/:id/confirm', inv, async (req, res) => {
+      const id = Number(req.params.id); const b = req.body; const arr = (k) => [].concat(b[k] || []);
+      try {
+        const ids = arr('productId'); const units = arr('units'); const raw = arr('rawName'); const codes = arr('code');
+        const rows = ids.map((pid, i) => ({ productId: pid, units: units[i], rawName: raw[i], code: codes[i] }));
+        const out = await inbox.confirmReview(id, { orderId: Number(b.orderId), rows, number: String(b.number || '').trim() || null, user: req.actor.name });
+        bounce(res, `/stock/orders/${out.order.id}`, out.check.ok ? 'ok' : 'error', out.check.ok ? 'Confirmation saved. It matches the order.' : `Confirmation saved, but ${out.check.missing.length} item${out.check.missing.length === 1 ? ' is' : 's are'} missing or short.`);
+      } catch (err) { bounce(res, `/stock/inbox/${id}`, 'error', err.message); }
+    });
+    app.post('/stock/inbox/:id/ignore', inv, (req, res) => { inbox.ignoreEmail(Number(req.params.id), `Ignored by ${req.actor.name}.`); bounce(res, '/stock/inbox', 'ok', 'Ignored.'); });
+    app.post('/stock/inbox/:id/vendor', inv, (req, res) => {
+      try { inbox.assignVendor(Number(req.params.id), Number(req.body.vendorId)); bounce(res, `/stock/inbox/${req.params.id}`, 'ok', 'Saved. Future emails from that address go to this vendor.'); }
+      catch (err) { bounce(res, `/stock/inbox/${req.params.id}`, 'error', err.message); }
+    });
+    app.post('/stock/inbox/:id/retry', inv, async (req, res) => {
+      try { const r = await inbox.retry(Number(req.params.id)); bounce(res, `/stock/inbox/${req.params.id}`, r.status === 'confirmed' ? 'ok' : 'error', `Result: ${r.status}`); }
+      catch (err) { bounce(res, `/stock/inbox/${req.params.id}`, 'error', err.message); }
+    });
+  }
 
   // ----- Idle items (nothing sold in 90 days) -----
   app.get('/stock/idle', inv, (req, res) => {
@@ -1174,4 +1294,4 @@ ${actorNavHtml(req.actor)}
   app.post('/stock/count/:id/cancel', aud, (req, res) => { ledger.cancelCount(Number(req.params.id)); bounce(res, '/stock/count', 'ok', 'Count cancelled.'); });
 }
 
-module.exports = { mount, parseCsv, guessProduct };
+module.exports = { mount, parseCsv, guessProduct, bestProductMatch, tokens };

@@ -812,6 +812,23 @@ async function handleOrderReply(owner, decision, code) {
   return text;
 }
 
+// "YES F3" emails the vendor rep about a confirmation problem; "NO F3" drops it.
+let stockInbox = null;
+async function handleFollowupReply(owner, decision, code) {
+  if (!stockOrders || !code) return null;
+  const m = code.match(/^f(\d+)$/i);
+  if (!m) return null;
+  const id = Number(m[1]);
+  if (!stockOrders.getFollowup(id)) return 'No matching follow-up. Check the code in the text, e.g. YES F3.';
+  const result = await stockOrders.resolveFollowup(id, decision, owner.name);
+  const text = stockOrders.followupOutcomeText(result, decision, owner.name);
+  if (result.ok) {
+    const others = db.getOwners().filter((o) => o.id !== owner.id);
+    await Promise.allSettled(others.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+  }
+  return text;
+}
+
 // An owner's YES/NO reply to a manual special request. Returns true if the
 // code matched a pending special (and was handled), false to let the caller
 // carry on with other kinds of replies.
@@ -2745,6 +2762,11 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
     const orderReply = await handleOrderReply(owner, decision, code);
     if (orderReply) return res.send(sms.shiftReplyTwiml(orderReply));
   }
+  // Owners decide whether to email a rep about a confirmation problem ("YES F3" / "NO F3").
+  if (owner && decision) {
+    const followReply = await handleFollowupReply(owner, decision, code);
+    if (followReply) return res.send(sms.shiftReplyTwiml(followReply));
+  }
   // Owners answer idle-item questions ("YES I12" / "NO ALL").
   if (owner && decision) {
     const idleReply = handleIdleReply(owner, decision, code);
@@ -2882,8 +2904,13 @@ if (LEDGER_ENABLED) {
   const stockLedger = require('./src/ledger').open();
   stockIdle = require('./src/idle').makeIdle(stockLedger);
   stockOrders = require('./src/orders').makeOrders(stockLedger, { mailer: require('./src/mailer'), venueName: VENUE_NAME });
+  stockInbox = require('./src/inbox').makeInbox(stockLedger, {
+    orders: stockOrders, receipt, prepareImage: prepareReceiptImage,
+    notifyOwners: (text) => sms.notifyOwnersShift(text), venueName: VENUE_NAME,
+    baseUrl: process.env.PUBLIC_BASE_URL || '', dataDir: require('path').dirname(process.env.INVENTORY_DB_PATH || require('path').join(__dirname, 'data', 'inventory.sqlite')),
+  });
   require('./src/stock-routes').mount(app, {
-    ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders,
+    ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders, inbox: stockInbox,
     notifyOwners: (text) => sms.notifyOwnersShift(text),
     venueName: VENUE_NAME,
     registerIdleJob: (fn) => { runIdleCheck = fn; },
@@ -2901,6 +2928,27 @@ function startIdleChecks() {
     runIdleCheck().then((out) => console.log('[idle]', out.message)).catch((err) => console.error('Idle check failed:', err.message));
   }, { timezone: tz });
   console.log(`Idle-item check scheduled for Mondays 10:00 (${tz}).`);
+}
+
+// The orders mailbox: read new vendor confirmations every few minutes, and once an
+// hour warn about placed orders that still have no confirmation.
+function startOrderMailbox() {
+  if (!stockInbox) return;
+  const cron = require('node-cron');
+  const tz = process.env.APP_TIMEZONE || 'America/New_York';
+  if (stockInbox.configured()) {
+    cron.schedule('*/5 * * * *', () => {
+      stockInbox.pollOnce().then((r) => { if (r.results && r.results.length) console.log(`[inbox] processed ${r.results.length}:`, r.results.map((x) => x.status).join(',')); })
+        .catch((err) => console.error('[inbox] poll error:', err.message));
+    }, { timezone: tz });
+    console.log('Orders mailbox is checked every 5 minutes.');
+  } else {
+    console.log('Orders mailbox is not set up (IMAP_HOST / IMAP_USER / IMAP_PASS).');
+  }
+  cron.schedule('15 * * * *', () => {
+    stockInbox.checkMissingConfirmations().then((r) => { if (r.length) console.log(`[inbox] ${r.length} order(s) still unconfirmed`); })
+      .catch((err) => console.error('[inbox] watchdog error:', err.message));
+  }, { timezone: tz });
 }
 
 const PORT = process.env.PORT || 3000;
@@ -2923,4 +2971,5 @@ app.listen(PORT, () => {
   scheduler.start();
   startCoverageEscalation();
   startIdleChecks();
+  startOrderMailbox();
 });

@@ -136,7 +136,8 @@ CREATE TABLE IF NOT EXISTS orders (
   approved_at INTEGER,
   sent_at INTEGER,
   send_error TEXT,
-  received_by TEXT
+  received_by TEXT,
+  confirm_alerted_at INTEGER                    -- when we last warned that no confirmation has arrived
 );
 -- What the vendor said it will deliver (a photo/screenshot or pasted text of their confirmation).
 CREATE TABLE IF NOT EXISTS order_confirmations (
@@ -153,6 +154,37 @@ CREATE TABLE IF NOT EXISTS order_confirmation_lines (
   product_id INTEGER NOT NULL REFERENCES products(id),
   raw_name TEXT,
   units REAL NOT NULL
+);
+-- Mail that reached the dedicated orders mailbox (vendor confirmations, replies from reps).
+CREATE TABLE IF NOT EXISTS inbound_emails (
+  id INTEGER PRIMARY KEY,
+  message_id TEXT UNIQUE,
+  from_addr TEXT,
+  subject TEXT,
+  received_at INTEGER NOT NULL,
+  vendor_id INTEGER REFERENCES vendors(id),
+  order_id INTEGER REFERENCES orders(id),
+  status TEXT NOT NULL,               -- confirmed | needs_review | unmatched_vendor | no_order | no_lines | ignored | error
+  detail TEXT,                        -- human-readable note, or the error
+  extracted TEXT,                     -- JSON of the lines read from the email (for review / retry)
+  raw_path TEXT                       -- saved .eml, so a failed email can be retried
+);
+-- Which sender address (or whole domain) belongs to which vendor, learned as mail arrives.
+CREATE TABLE IF NOT EXISTS vendor_senders (
+  sender TEXT PRIMARY KEY,            -- lower-case address or @domain
+  vendor_id INTEGER NOT NULL REFERENCES vendors(id)
+);
+-- Questions to put to a vendor rep: "your confirmation is missing items" or "no confirmation yet".
+CREATE TABLE IF NOT EXISTS order_followups (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  kind TEXT NOT NULL,                 -- mismatch | no_confirmation
+  detail TEXT,                        -- JSON list for mismatches
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | sending | sent | dismissed | failed
+  created_at INTEGER NOT NULL,
+  resolved_by TEXT,
+  resolved_at INTEGER,
+  error TEXT
 );
 -- Things that did not arrive as expected, kept so credits can be claimed from the vendor.
 CREATE TABLE IF NOT EXISTS order_issues (
@@ -233,6 +265,7 @@ function open(dbPath = DEFAULT_PATH) {
   ensureColumn('vendors', 'account_number', 'TEXT');
   ensureColumn('vendors', 'confirmation_trust', "TEXT NOT NULL DEFAULT 'verify'");
   ensureColumn('orders', 'received_by', 'TEXT');
+  ensureColumn('orders', 'confirm_alerted_at', 'INTEGER');
   for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
   return makeLedger(db);
 }
