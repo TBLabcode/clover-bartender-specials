@@ -21,6 +21,7 @@ const auth = require('./src/auth');
 const social = require('./src/social');
 const { withHashtags } = require('./src/hashtags');
 const receipt = require('./src/receipt');
+const { findInvoiceChanges, formatInvoiceAlert } = require('./src/invoiceCheck');
 const { prepareReceiptImage } = require('./src/image');
 
 // Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22.
@@ -1038,6 +1039,11 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
     const itemsJson = JSON.stringify(items.map((i) => ({ id: i.id, name: i.name }))).replace(/</g, '\\u003c');
     const drinksPerUnitOverrides = db.getDrinksPerUnitOverrides();
 
+    // What the invoice itself says for each line (name, units, drinks the
+    // form pre-fills). Saved server-side so /inventory/confirm can tell the
+    // owners if anything was changed on the review screen.
+    const baselineLines = [];
+
     const rowsHtml = lines
       .map((line, i) => {
         const lookupName = line.displayName || line.name;
@@ -1054,6 +1060,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
           : line.sizeMl === 750 ? line.count * DRINKS_PER_750ML
           : line.sizeMl === 1000 ? line.count * DRINKS_PER_1L
           : line.count;
+        baselineLines.push({ index: i, name: lookupName, units: line.count, drinks });
         const sizeLabel = line.sizeMl ? `${line.sizeMl}ml` : (line.rawSize || 'unknown size');
         const codeNote = line.code ? ` (code ${line.code})` : '';
         const nameNote = lookupName !== line.name ? `"${line.name}" → ${lookupName}` : `"${line.name}"`;
@@ -1065,6 +1072,16 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
         return renderInventoryRow(i, match, drinks, receiptNote, match ? null : lookupName, line.code, line.count);
       })
       .join('');
+
+    const receiptToken = crypto.randomBytes(16).toString('hex');
+    db.saveReceiptBaseline(receiptToken, {
+      uploadedBy: req.actor && req.actor.name,
+      uploadedByIsOwner: !!(req.actor && req.actor.isOwner),
+      lines: baselineLines,
+    });
+    const reviewNotice = req.actor && req.actor.isOwner
+      ? ''
+      : '<p class="subtitle">Any change you make to the invoice amounts is reported to the owners.</p>';
 
     res.send(`
       <!DOCTYPE html>
@@ -1081,7 +1098,9 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
           <p class="subtitle">
             Check each item and quantity, fix anything that looks wrong, then confirm.
           </p>
+          ${reviewNotice}
           <form method="POST" action="/inventory/confirm" id="inventoryForm">
+            <input type="hidden" name="receiptToken" value="${receiptToken}" />
             <div id="itemRows">${rowsHtml}</div>
             <button type="button" id="addRowBtn" class="secondary-btn">+ Add another item</button>
 
@@ -1249,6 +1268,8 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
   // not positionally aligned with the arrays above, matched via originalIndexes instead.
   const rememberedIndexes = new Set([].concat(req.body.rememberRatio || []));
 
+  const receiptToken = typeof req.body.receiptToken === 'string' ? req.body.receiptToken : '';
+
   const rowCount = drinksToAdd.length;
   if (rowCount === 0) {
     return res.status(400).send('At least one item is required.');
@@ -1269,7 +1290,13 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
   // of letting one bad row throw away every row that already succeeded.
   const succeeded = [];
   const failed = [];
+  const submittedRows = [];
   for (let i = 0; i < rowCount; i++) {
+    submittedRows.push({
+      originalIndex: originalIndexes[i],
+      drinks: drinksToAdd[i],
+      name: newItemNames[i] || itemIds[i],
+    });
     try {
       let item;
       if (itemIds[i]) {
@@ -1278,6 +1305,7 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
         item = await clover.createItem(newItemNames[i], newItemPriceCents[i], newItemCodes[i]);
       }
       const newQuantity = await clover.addToItemStock(item.id, drinksToAdd[i]);
+      submittedRows[i].name = item.name;
       const newTag = itemIds[i] ? '' : ' (new item)';
       succeeded.push(`${item.name}${newTag}: +${drinksToAdd[i]} (now ${newQuantity})`);
 
@@ -1288,6 +1316,25 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
       const label = itemIds[i] ? itemIds[i] : newItemNames[i];
       failed.push(`${label}: ${err.message}`);
     }
+  }
+
+  // Safeguard: tell the owners if anything differs from what the invoice
+  // said. Owners editing their own upload don't need the text. Never lets a
+  // notification problem get in the way of the inventory update itself.
+  try {
+    const baseline = receiptToken ? db.getReceiptBaseline(receiptToken) : null;
+    if (receiptToken) db.removeReceiptBaseline(receiptToken);
+    const actorIsOwner = !!(req.actor && req.actor.isOwner);
+    if (!actorIsOwner) {
+      const changes = baseline ? findInvoiceChanges(baseline, submittedRows) : null;
+      if (changes === null || changes.length > 0) {
+        const alert = formatInvoiceAlert(req.actor && req.actor.name, changes);
+        console.warn(`[inventory] ${alert.replace(/\n/g, ' | ')}`);
+        await sms.notifyOwners(alert);
+      }
+    }
+  } catch (err) {
+    console.error('Invoice check failed:', err.message);
   }
 
   const summaryHtml = [

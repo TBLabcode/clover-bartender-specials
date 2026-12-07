@@ -37,6 +37,7 @@ function readDb() {
       scheduleOverrides: {},
       nextCoverageRequestNumber: 0,
       drinksPerUnitOverrides: {},
+      receiptBaselines: {},
     };
   }
   const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -50,6 +51,7 @@ function readDb() {
   if (!data.scheduleOverrides) data.scheduleOverrides = {};
   if (!data.nextCoverageRequestNumber) data.nextCoverageRequestNumber = 0;
   if (!data.drinksPerUnitOverrides) data.drinksPerUnitOverrides = {};
+  if (!data.receiptBaselines) data.receiptBaselines = {};
   return data;
 }
 
@@ -379,7 +381,38 @@ function setDrinksPerUnitOverride(itemId, drinksPerUnit) {
   return data.drinksPerUnitOverrides;
 }
 
+// --- Invoice baselines: what the invoice photo actually said, saved at upload
+// time (server-side, so the review form can't be used to rewrite it) and
+// compared against what was confirmed. Anything older than a day is dropped. ---
+
+const RECEIPT_BASELINE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function saveReceiptBaseline(token, baseline) {
+  const data = readDb();
+  const cutoff = Date.now() - RECEIPT_BASELINE_TTL_MS;
+  for (const [t, b] of Object.entries(data.receiptBaselines)) {
+    if (!b.createdAt || b.createdAt < cutoff) delete data.receiptBaselines[t];
+  }
+  data.receiptBaselines[token] = { ...baseline, createdAt: Date.now() };
+  writeDb(data);
+}
+
+function getReceiptBaseline(token) {
+  return readDb().receiptBaselines[token] || null;
+}
+
+function removeReceiptBaseline(token) {
+  const data = readDb();
+  if (data.receiptBaselines[token]) {
+    delete data.receiptBaselines[token];
+    writeDb(data);
+  }
+}
+
 module.exports = {
+  saveReceiptBaseline,
+  getReceiptBaseline,
+  removeReceiptBaseline,
   DAYS,
   SHIFT_TYPES,
   normalizePhone,
