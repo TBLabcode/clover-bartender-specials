@@ -2762,6 +2762,20 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
     const orderReply = await handleOrderReply(owner, decision, code);
     if (orderReply) return res.send(sms.shiftReplyTwiml(orderReply));
   }
+  // Owners add a heavy-weekend boost to an order that is waiting ("BOOST O12 50").
+  const boostMatch = owner && stockOrders ? body.match(/^BOOST\s*O(\d+)\s+(\d{1,3})\s*%?\s*(.*)$/i) : null;
+  if (boostMatch) {
+    try {
+      const id = Number(boostMatch[1]);
+      const before = stockOrders.getOrder(id);
+      if (!before) return res.send(sms.shiftReplyTwiml('No matching order. Check the code in the text, e.g. BOOST O12 50.'));
+      const o = stockOrders.applyBoost(id, Number(boostMatch[2]), { note: (boostMatch[3] || '').trim().slice(0, 80) || null, user: owner.name });
+      const text = `${owner.name} boosted order O${id} (${o.vendor_name}) by +${o.boost_pct || 0}%${o.boost_note ? ` (${o.boost_note})` : ''}. Earlier approvals no longer count.\n${stockOrders.approvalText(o)}`;
+      const others = db.getOwners().filter((x) => x.id !== owner.id);
+      if (before.status === 'pending') await Promise.allSettled(others.map((x) => sms.sendShiftText(`+1${x.phone}`, text)));
+      return res.send(sms.shiftReplyTwiml(before.status === 'pending' ? text : `Boost applied to draft O${id}: now ${o.lines.length} items, about $${(o.totalCents / 100).toFixed(2)}.`));
+    } catch (err) { return res.send(sms.shiftReplyTwiml(err.message)); }
+  }
   // Owners decide whether to email a rep about a confirmation problem ("YES F3" / "NO F3").
   if (owner && decision) {
     const followReply = await handleFollowupReply(owner, decision, code);
@@ -2903,7 +2917,7 @@ let runIdleCheck = null;
 if (LEDGER_ENABLED) {
   const stockLedger = require('./src/ledger').open();
   stockIdle = require('./src/idle').makeIdle(stockLedger);
-  stockOrders = require('./src/orders').makeOrders(stockLedger, { mailer: require('./src/mailer'), venueName: VENUE_NAME });
+  stockOrders = require('./src/orders').makeOrders(stockLedger, { mailer: require('./src/mailer'), venueName: VENUE_NAME, ownerCount: () => db.getOwners().length });
   stockInbox = require('./src/inbox').makeInbox(stockLedger, {
     orders: stockOrders, receipt, prepareImage: prepareReceiptImage,
     notifyOwners: (text) => sms.notifyOwnersShift(text), venueName: VENUE_NAME,

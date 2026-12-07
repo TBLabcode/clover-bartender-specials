@@ -137,7 +137,15 @@ CREATE TABLE IF NOT EXISTS orders (
   sent_at INTEGER,
   send_error TEXT,
   received_by TEXT,
-  confirm_alerted_at INTEGER                    -- when we last warned that no confirmation has arrived
+  confirm_alerted_at INTEGER,                   -- when we last warned that no confirmation has arrived
+  boost_pct REAL,                               -- "heavy weekend" increase an owner applied
+  boost_note TEXT,
+  flags TEXT,                                   -- JSON: things that look unusual about this order
+  blocked INTEGER NOT NULL DEFAULT 0,           -- cannot be approved (over the hard cap, or flagged while away)
+  approvals_needed INTEGER NOT NULL DEFAULT 1,  -- 2 when the order looks unusual
+  first_approver TEXT,
+  first_approved_at INTEGER,
+  away_made INTEGER NOT NULL DEFAULT 0          -- built while away mode was on
 );
 -- What the vendor said it will deliver (a photo/screenshot or pasted text of their confirmation).
 CREATE TABLE IF NOT EXISTS order_confirmations (
@@ -155,6 +163,8 @@ CREATE TABLE IF NOT EXISTS order_confirmation_lines (
   raw_name TEXT,
   units REAL NOT NULL
 );
+-- Small switches kept in the database (e.g. "away mode").
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- Mail that reached the dedicated orders mailbox (vendor confirmations, replies from reps).
 CREATE TABLE IF NOT EXISTS inbound_emails (
   id INTEGER PRIMARY KEY,
@@ -206,7 +216,9 @@ CREATE TABLE IF NOT EXISTS order_lines (
   order_id INTEGER NOT NULL REFERENCES orders(id),
   product_id INTEGER NOT NULL REFERENCES products(id),
   units REAL NOT NULL,
-  unit_cost_cents INTEGER
+  unit_cost_cents INTEGER,
+  base_units REAL,                              -- quantity before any boost
+  suggested_units REAL                          -- what the app suggested when the order was built
 );
 
 -- "Nothing has sold in 90 days: archive it?" questions sent to the owners.
@@ -266,6 +278,10 @@ function open(dbPath = DEFAULT_PATH) {
   ensureColumn('vendors', 'confirmation_trust', "TEXT NOT NULL DEFAULT 'verify'");
   ensureColumn('orders', 'received_by', 'TEXT');
   ensureColumn('orders', 'confirm_alerted_at', 'INTEGER');
+  for (const [c, d] of [['boost_pct', 'REAL'], ['boost_note', 'TEXT'], ['flags', 'TEXT'], ['blocked', 'INTEGER NOT NULL DEFAULT 0'], ['approvals_needed', 'INTEGER NOT NULL DEFAULT 1'],
+    ['first_approver', 'TEXT'], ['first_approved_at', 'INTEGER'], ['away_made', 'INTEGER NOT NULL DEFAULT 0']]) ensureColumn('orders', c, d);
+  ensureColumn('order_lines', 'base_units', 'REAL');
+  ensureColumn('order_lines', 'suggested_units', 'REAL');
   for (const [c, d] of [['requested_by', 'TEXT'], ['requested_at', 'INTEGER'], ['approved_by', 'TEXT'], ['approved_at', 'INTEGER'], ['sent_at', 'INTEGER'], ['send_error', 'TEXT']]) ensureColumn('orders', c, d);
   return makeLedger(db);
 }
@@ -697,8 +713,11 @@ function makeLedger(db) {
 
   const lastSalesImport = () => db.prepare('SELECT * FROM sales_imports WHERE voided_at IS NULL ORDER BY range_end DESC LIMIT 1').get() || null;
 
+  const getSetting = (key, fallback = null) => { const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(key); return r ? r.value : fallback; };
+  const setSetting = (key, value) => (value == null ? db.prepare('DELETE FROM settings WHERE key = ?').run(key) : db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(key, String(value)));
+
   return {
-    db, close: () => db.close(),
+    db, close: () => db.close(), getSetting, setSetting,
     upsertVendor, getVendor, updateVendor, setVendorProducts, ensureVendor, listVendors,
     addProduct, updateProduct, archiveProduct, unarchiveProduct, getProduct, listProducts, importProducts,
     recordMovement, stockOf,

@@ -12,7 +12,7 @@ const MIN_HISTORY_DAYS = 7;       // need a week of sales before trusting usage
 const USAGE_WINDOW_DAYS = 56;     // look at the last eight weeks of imports
 const CASE_CATEGORIES = ['beer', 'cider'];
 
-function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
+function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 2 } = {}) {
   const db = ledger.db;
   const now = () => Date.now();
   const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -96,21 +96,134 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   }
 
   // ---------- saved orders ----------
+  // ---------- safety rails: away mode, heavy-weekend boost, unusual-order checks ----------
+  const cfg = () => ({
+    limitMultiple: Number(process.env.ORDER_LIMIT_MULTIPLE) || 1.5,      // total vs this vendor's usual weekly spend
+    lineMultiple: Number(process.env.ORDER_LINE_MULTIPLE) || 2,          // one item vs its usual quantity
+    hardCapCents: process.env.ORDER_HARD_CAP_DOLLARS ? Math.round(Number(process.env.ORDER_HARD_CAP_DOLLARS) * 100) : null,
+    awayMaxBoost: process.env.AWAY_MAX_BOOST != null && process.env.AWAY_MAX_BOOST !== '' ? Number(process.env.AWAY_MAX_BOOST) : 50,
+    maxBoost: 200,
+  });
+  const todayStr = (ms = now()) => new Date(ms).toISOString().slice(0, 10);
+
+  // Away mode: while on, orders can only be the app's own suggestion (plus a capped boost), and
+  // anything that looks unusual is blocked outright instead of needing a second owner.
+  function getAway() {
+    let a = null; try { a = JSON.parse(ledger.getSetting('away') || 'null'); } catch (e) { a = null; }
+    if (!a || !a.on) return { on: false };
+    if (a.until && a.until < todayStr()) { ledger.setSetting('away', null); return { on: false, expired: true }; }
+    return a;
+  }
+  function setAway(on, { user = null, until = null } = {}) {
+    if (!on) { ledger.setSetting('away', null); return { on: false }; }
+    if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) throw new Error('Enter the return date as yyyy-mm-dd, or leave it empty.');
+    if (until && until < todayStr()) throw new Error('The return date has already passed.');
+    const a = { on: true, by: user, since: now(), until: until || null };
+    ledger.setSetting('away', JSON.stringify(a)); return a;
+  }
+
+  // What the app would order for one vendor right now: Map(productId -> units).
+  function suggestedFor(vendorId, sug = suggest()) {
+    const v = sug.vendors.find((x) => x.vendor.id === vendorId);
+    return new Map((v ? v.lines : []).map((l) => [l.productId, l.units]));
+  }
+
   function createOrder({ vendorId, lines, user = null, note = null }) {
     if (!ledger.getVendor(vendorId)) throw new Error('Pick a vendor.');
-    const keep = (lines || []).filter((l) => Number(l.units) > 0);
+    const sug = suggest();
+    const sugMap = suggestedFor(vendorId, sug);
+    const away = getAway();
+    let keep = (lines || []).filter((l) => Number(l.units) > 0);
+    if (away.on) {
+      // Whatever was typed is ignored: away mode orders exactly what the app suggests.
+      keep = [...sugMap].map(([productId, units]) => ({ productId, units }));
+      if (!keep.length) throw new Error('Away mode is on, and the app has nothing to suggest for this vendor right now.');
+      note = [note, 'Away mode: quantities are the app\'s suggestion.'].filter(Boolean).join(' ');
+    }
     if (!keep.length) throw new Error('An order needs at least one item.');
-    return db.transaction(() => {
-      const id = db.prepare('INSERT INTO orders (vendor_id, note, created_by, created_at) VALUES (?,?,?,?)')
-        .run(vendorId, note, user, now()).lastInsertRowid;
+    const id = db.transaction(() => {
+      const oid = db.prepare('INSERT INTO orders (vendor_id, note, created_by, created_at, away_made) VALUES (?,?,?,?,?)')
+        .run(vendorId, note, user, now(), away.on ? 1 : 0).lastInsertRowid;
       for (const l of keep) {
         const p = ledger.getProduct(Number(l.productId));
         if (!p) throw new Error('Unknown product in the order.');
-        db.prepare('INSERT INTO order_lines (order_id, product_id, units, unit_cost_cents) VALUES (?,?,?,?)')
-          .run(id, p.id, Number(l.units), p.cost_cents_per_unit);
+        db.prepare('INSERT INTO order_lines (order_id, product_id, units, unit_cost_cents, suggested_units) VALUES (?,?,?,?,?)')
+          .run(oid, p.id, Number(l.units), p.cost_cents_per_unit, sugMap.get(p.id) ?? 0);
       }
-      return id;
+      return oid;
     })();
+    evaluate(id);
+    return id;
+  }
+
+  const orderTotal = (lines) => lines.reduce((s, l) => s + (l.unit_cost_cents != null ? Math.round(l.units * l.unit_cost_cents) : 0), 0);
+
+  // Past orders from this vendor that were actually sent on (the "usual" to compare against).
+  function history(vendorId, excludeId) {
+    const ids = db.prepare(`SELECT id FROM orders WHERE vendor_id = ? AND id <> ? AND status IN ('approved','placed','received') AND created_at > ? ORDER BY id DESC LIMIT 8`)
+      .all(vendorId, excludeId, now() - 120 * 86400000).map((r) => r.id);
+    return ids.map((id) => db.prepare('SELECT product_id, units, unit_cost_cents FROM order_lines WHERE order_id = ?').all(id));
+  }
+
+  // Looks for anything out of the ordinary and stores it on the order. Cheap enough to run on every change.
+  function evaluate(orderId) {
+    const o = getOrder(orderId);
+    if (!o) return null;
+    const c = cfg(); const away = getAway();
+    const boost = 1 + (o.boost_pct || 0) / 100;
+    const flags = [];
+    const hist = history(o.vendor_id, orderId);
+    const totals = hist.map(orderTotal).filter((t) => t > 0);
+    let typical = null; let basis = '';
+    if (totals.length >= 3) { typical = totals.reduce((a, b) => a + b, 0) / totals.length; basis = `your last ${totals.length} orders from them`; }
+    else {
+      // Not enough history yet: compare with what the app itself suggested when the order was built.
+      const sugTotal = o.lines.reduce((t, l) => t + (l.suggested_units > 0 && l.unit_cost_cents != null ? Math.round(l.suggested_units * l.unit_cost_cents) : 0), 0);
+      if (sugTotal > 0) { typical = sugTotal; basis = "the app's own suggestion"; }
+    }
+    if (typical && o.totalCents > typical * c.limitMultiple * boost) {
+      flags.push({ kind: 'total', text: `Total $${(o.totalCents / 100).toFixed(0)} is well above the usual $${(typical / 100).toFixed(0)} (${basis}).` });
+    }
+    if (c.hardCapCents && o.totalCents > c.hardCapCents) {
+      flags.push({ kind: 'cap', hard: true, text: `Total $${(o.totalCents / 100).toFixed(0)} is over the hard limit of $${(c.hardCapCents / 100).toFixed(0)}.` });
+    }
+    for (const l of o.lines) {
+      const past = hist.map((h) => h.find((x) => x.product_id === l.product_id)).filter(Boolean).map((x) => x.units);
+      const ref = past.length >= 2 ? past.reduce((a, b) => a + b, 0) / past.length : (l.suggested_units > 0 ? l.suggested_units : null);
+      const step = l.units_per_case && CASE_CATEGORIES.includes(l.category) ? l.units_per_case : 1;
+      if (ref && l.units > ref * c.lineMultiple * boost && l.units - ref > step) {
+        flags.push({ kind: 'line', productId: l.product_id, text: `${l.name}: ${l.units} is far more than the usual ${Math.round(ref)}.` });
+      }
+    }
+    const hard = flags.some((f) => f.hard);
+    const blocked = hard || (away.on && flags.length > 0) ? 1 : 0;
+    const needed = flags.length ? Math.max(1, Math.min(2, ownerCount())) : 1;
+    db.prepare('UPDATE orders SET flags = ?, blocked = ?, approvals_needed = ? WHERE id = ?').run(JSON.stringify(flags), blocked, needed, orderId);
+    return { flags, blocked: !!blocked, approvalsNeeded: needed };
+  }
+
+  // "Heavy weekend": scale every line up by pct percent (0 puts it back). Only before approval.
+  function applyBoost(id, pct, { note = null, user = null } = {}) {
+    const o = getOrder(id);
+    if (!o) throw new Error('Order not found.');
+    if (!['draft', 'pending'].includes(o.status)) throw new Error(`Only a draft or waiting order can be boosted (this one is ${o.status}).`);
+    const c = cfg(); const p = Number(pct);
+    if (!Number.isFinite(p) || p < 0) throw new Error('The boost must be a percentage like 25, 50 or 100 (0 removes it).');
+    if (p > c.maxBoost) throw new Error(`The most you can boost an order is ${c.maxBoost}%.`);
+    const away = getAway();
+    if (away.on && p > c.awayMaxBoost) throw new Error(`Away mode caps the boost at ${c.awayMaxBoost}%.`);
+    db.transaction(() => {
+      for (const l of o.lines) {
+        const base = l.base_units != null ? l.base_units : l.units;
+        const scaled = p === 0 ? base : Math.max(base, Math.round(base * (1 + p / 100)));
+        db.prepare('UPDATE order_lines SET base_units = ?, units = ? WHERE id = ?').run(base, scaled, l.id);
+      }
+      // A changed order voids any approval already given.
+      db.prepare('UPDATE orders SET boost_pct = ?, boost_note = ?, first_approver = NULL, first_approved_at = NULL WHERE id = ?')
+        .run(p === 0 ? null : p, p === 0 ? null : (note || null), id);
+    })();
+    evaluate(id);
+    return getOrder(id);
   }
 
   function getOrder(id) {
@@ -120,7 +233,8 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
     const lines = db.prepare(`SELECT l.*, p.name, p.unit_label, p.units_per_case, p.category FROM order_lines l
       JOIN products p ON p.id = l.product_id WHERE l.order_id = ? ORDER BY p.category, lower(p.name)`).all(id);
     const totalCents = lines.reduce((s, l) => s + (l.unit_cost_cents != null ? Math.round(l.units * l.unit_cost_cents) : 0), 0);
-    return { ...o, lines, totalCents, unknownCost: lines.filter((l) => l.unit_cost_cents == null).length };
+    let flagList = []; try { flagList = o.flags ? JSON.parse(o.flags) : []; } catch (e) { flagList = []; }
+    return { ...o, lines, totalCents, unknownCost: lines.filter((l) => l.unit_cost_cents == null).length, flagList };
   }
 
   const listOrders = (limit = 20) => db.prepare(`SELECT o.*, v.name AS vendor_name,
@@ -147,7 +261,9 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
     const o = getOrder(id);
     if (!o) throw new Error('Order not found.');
     if (o.lines.length === 0) throw new Error('That order has no items.');
-    const r = db.prepare("UPDATE orders SET status = 'pending', requested_by = ?, requested_at = ? WHERE id = ? AND status = 'draft'").run(user, now(), id);
+    const ev = evaluate(id);
+    if (ev && ev.blocked) throw new Error(`This order is blocked: ${ev.flags.map((f) => f.text).join(' ')}${getAway().on ? ' Away mode is on, so unusual orders cannot be sent. An owner can turn away mode off.' : ''}`);
+    const r = db.prepare("UPDATE orders SET status = 'pending', requested_by = ?, requested_at = ?, first_approver = NULL, first_approved_at = NULL WHERE id = ? AND status = 'draft'").run(user, now(), id);
     if (!r.changes) throw new Error('Only a draft order can be sent for approval.');
     return getOrder(id);
   }
@@ -159,8 +275,14 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
     const top = order.lines.slice(0, 6).map((l) => `${qty(l)} ${l.name}`).join(', ');
     const more = order.lines.length > 6 ? ` +${order.lines.length - 6} more` : '';
     const how = order.order_method === 'email' && order.rep_email ? `emails it to ${order.rep_email}` : 'marks it approved (you place it)';
+    const extra = [];
+    if (order.boost_pct) extra.push(`Heavy weekend +${order.boost_pct}%${order.boost_note ? ` (${order.boost_note})` : ''}.`);
+    if (order.flagList && order.flagList.length) extra.push(`WARNING, this looks unusual: ${order.flagList.slice(0, 4).map((f) => f.text).join(' ')}`);
+    if (order.approvals_needed > 1) extra.push(`It needs TWO owners to approve${order.first_approver ? ` (${order.first_approver} has, one more needed)` : ''}.`);
+    const needMore = order.approvals_needed > 1 && order.first_approver;
     return `${venueName ? `${venueName}: ` : ''}Order ${codeOf(order.id)} for ${order.vendor_name}: ${order.lines.length} items, about $${(order.totalCents / 100).toFixed(2)}${order.unknownCost ? ` (+${order.unknownCost} with no cost)` : ''}.\n${top}${more}\n` +
-      `${link ? `Review: ${link}\n` : ''}Reply YES ${codeOf(order.id)} to approve (${how}) or NO ${codeOf(order.id)} to cancel.`;
+      `${extra.length ? `${extra.join(' ')}\n` : ''}${link ? `Review: ${link}\n` : ''}Reply YES ${codeOf(order.id)} to approve (${needMore ? 'this sends it' : how}) or NO ${codeOf(order.id)} to cancel. ` +
+      `Busy weekend? Reply BOOST ${codeOf(order.id)} 25 (or 50, 100) first.`;
   }
   const codeOf = (id) => `O${id}`;
 
@@ -186,9 +308,21 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   // Owner said yes. Marks it approved, then emails the rep when the vendor takes email orders.
   // Exactly one caller can win the pending -> approved step, so an order is never sent twice.
   async function approve(id, user = null) {
-    const claimed = db.prepare("UPDATE orders SET status = 'approved', approved_by = ?, approved_at = ?, send_error = NULL WHERE id = ? AND status = 'pending'").run(user, now(), id);
-    const o = getOrder(id);
+    let o = getOrder(id);
     if (!o) return { ok: false, error: 'Order not found.' };
+    if (['draft', 'pending'].includes(o.status) && o.blocked) return { ok: false, error: `Order ${codeOf(id)} is blocked and cannot be approved: ${o.flagList.map((f) => f.text).join(' ')}`, order: o };
+    // Unusual orders need two different owners. The first YES is recorded; the second one sends it.
+    if (o.status === 'pending' && o.approvals_needed > 1) {
+      for (let tries = 0; tries < 3 && o.status === 'pending' && !o.first_approver; tries++) {
+        const first = db.prepare("UPDATE orders SET first_approver = ?, first_approved_at = ? WHERE id = ? AND status = 'pending' AND first_approver IS NULL").run(user, now(), id);
+        o = getOrder(id);
+        if (first.changes) return { ok: true, waiting: true, order: o };
+      }
+      if (o.status === 'pending' && o.first_approver === user) return { ok: false, waiting: true, error: `You already approved order ${codeOf(id)}. It needs a different owner to say YES too.`, order: o };
+    }
+    const by = o.approvals_needed > 1 && o.first_approver && o.first_approver !== user ? `${o.first_approver} & ${user}` : user;
+    const claimed = db.prepare("UPDATE orders SET status = 'approved', approved_by = ?, approved_at = ?, send_error = NULL WHERE id = ? AND status = 'pending'").run(by, now(), id);
+    o = getOrder(id);
     if (!claimed.changes) return { ok: false, already: o.status, by: o.approved_by, order: o };
     return dispatch(id, user);
   }
@@ -214,6 +348,7 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   // One line for everyone who needs to know how an approval or denial turned out.
   function outcomeText(result, decision, who) {
     if (result.already) return `Order ${codeOf(result.order.id)} was already ${result.already}${result.by ? ` by ${result.by}` : ''}.`;
+    if (result.waiting && result.ok) return `Order ${codeOf(result.order.id)} (${result.order.vendor_name}): ${who} approved. This order looks unusual, so one more owner must reply YES ${codeOf(result.order.id)} before it is sent.`;
     if (!result.ok) return result.error;
     const o = result.order; const tag = `Order ${codeOf(o.id)} (${o.vendor_name})`;
     if (decision === 'NO') return `${tag} was cancelled by ${who}.`;
@@ -519,7 +654,7 @@ function makeOrders(ledger, { mailer = null, venueName = '' } = {}) {
   return { suggest, usage, createOrder, getOrder, listOrders, markPlaced, cancelOrder, markReceived, orderText, requestApproval, approvalText, outcomeText, approve, dispatch, deny, codeOf,
     latestConfirmation, saveConfirmation, expectedLines, receiveDelivery, listIssues, resolveIssue, claimText, recentDelivery,
     verifyConfirmation, confirmationProblems, confirmationState, getFollowup, listFollowups, followupOwnerText, followupEmail, resolveFollowup, followupOutcomeText, followupCode,
-    awaitingConfirmation, raiseNoConfirmation, SAFETY, MIN_HISTORY_DAYS };
+    awaitingConfirmation, raiseNoConfirmation, getAway, setAway, applyBoost, evaluate, cfg, SAFETY, MIN_HISTORY_DAYS };
 }
 
 module.exports = { makeOrders };

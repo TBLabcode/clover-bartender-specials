@@ -678,10 +678,11 @@ ${actorNavHtml(req.actor)}
 
   app.get('/stock/orders', inv, (req, res) => {
     const sug = orders.suggest();
+    const away = orders.getAway();
     const vendorBlocks = sug.vendors.map((v) => {
       const rows = v.lines.map((l) => `<tr>
         <td>${esc(l.name)}<div class="muted" style="font-size:12px">${r1(l.stockUnits)} on hand${l.onOrderUnits ? ` + ${r1(l.onOrderUnits)} ordered` : ''} · target ${r1(l.targetUnits)}${l.basis === 'par' ? ' (par)' : ''}${l.weeklyUsageUnits ? ` · sells ${r1(l.weeklyUsageUnits)}/wk` : ''}</div></td>
-        <td class="num"><input class="qty" style="width:84px" type="number" min="0" step="1" name="units" value="${l.units}" />
+        <td class="num"><input class="qty" style="width:84px" type="number" min="0" step="1" name="units" value="${l.units}" ${away.on ? 'readonly' : ''} />
           <input type="hidden" name="pid" value="${l.productId}" /><div class="muted" style="font-size:12px">${l.cases ? `${l.cases} cs` : esc(l.unitLabel)}</div></td>
         <td class="num hide-sm">${money(l.lineCents)}</td></tr>`).join('');
       return `<form method="POST" action="/stock/orders/create" style="margin:18px 0">
@@ -696,12 +697,19 @@ ${actorNavHtml(req.actor)}
       <p class="subtitle"><a href="/stock/vendors">Assign them to a vendor</a> and they will join that vendor's order.</p>
       <table class="stock">${sug.noVendor.map((l) => `<tr><td><a href="/stock/products/${l.productId}">${esc(l.name)}</a></td><td class="num">${qtyText(l)}</td></tr>`).join('')}</table></details>` : '';
     const recent = orders.listOrders().map((o) => `<tr><td><a href="/stock/orders/${o.id}">#${o.id}</a></td><td>${esc(o.vendor_name)}</td><td class="num hide-sm">${o.line_count} items</td>
-      <td>${esc(o.status)}${confBadge(o.id)}</td><td class="muted hide-sm">${esc(new Date(o.created_at).toISOString().slice(0, 10))}</td></tr>`).join('');
+      <td>${esc(o.status)}${o.blocked ? ' <span class="neg">blocked</span>' : (o.approvals_needed > 1 && ['draft', 'pending'].includes(o.status) ? ' <span class="neg">unusual</span>' : '')}${o.boost_pct ? ` <span class="muted">+${o.boost_pct}%</span>` : ''}${confBadge(o.id)}</td><td class="muted hide-sm">${esc(new Date(o.created_at).toISOString().slice(0, 10))}</td></tr>`).join('');
     const basis = sug.usingSales ? `Based on ${sug.historyDays} days of sales.`
       : `Only ${sug.historyDays} day${sug.historyDays === 1 ? '' : 's'} of sales imported, so only products with a weekly par are suggested. <a href="/stock/sales">Import sales</a> to unlock the rest.`;
     page(req, res, 'Weekly orders', `
       ${banner(req)}
-      <p class="subtitle">${basis} Suggestions aim to cover a week plus delivery time, counting what is already on order. Change any number, then save a draft.</p>
+      ${away.on ? `<div class="error-banner"><strong>Away mode is ON</strong> (turned on by ${esc(away.by || 'an owner')}${away.until ? `, until ${esc(away.until)}` : ''}). Orders can only be the app's own suggestion${orders.cfg().awayMaxBoost ? `, with at most a +${orders.cfg().awayMaxBoost}% boost` : ''}, and anything unusual is blocked.
+        ${req.actor.isOwner ? `<form method="POST" action="/stock/orders/away" style="display:inline"><input type="hidden" name="on" value="0" /><button type="submit" class="secondary-btn">Turn away mode off</button></form>` : ''}</div>`
+        : (req.actor.isOwner ? `<details><summary>Going away? Lock ordering down</summary>
+          <form method="POST" action="/stock/orders/away" class="row-form"><input type="hidden" name="on" value="1" />
+            <label>Back on <input name="until" type="date" /></label> <span class="muted">(leave empty to stay on until you turn it off)</span>
+            <button type="submit">Turn on away mode</button></form>
+          <p class="muted">While it is on, nobody can type their own quantities: an order is whatever the app suggests (at most a small boost), and anything that looks unusual is blocked instead of sent.</p></details>` : '')}
+      <p class="subtitle">${basis} Suggestions aim to cover a week plus delivery time, counting what is already on order. ${away.on ? 'Quantities are locked while away mode is on.' : 'Change any number, then save a draft.'}</p>
       ${vendorBlocks || (sug.noVendor.length ? '' : '<p class="subtitle">Nothing needs ordering right now.</p>')}
       ${noVendorHtml}
       ${sug.needsPar && !sug.usingSales ? `<p class="muted">${sug.needsPar} products have no par and no sales history yet.</p>` : ''}
@@ -759,11 +767,38 @@ ${actorNavHtml(req.actor)}
     bounce(res, `/stock/orders/${id}`, result.sent ? 'ok' : 'error', result.sent ? `Emailed to ${result.order.rep_email}.` : (result.error || 'Not sent.'));
   });
 
+  // Owner-only: lock ordering down while away.
+  app.post('/stock/orders/away', inv, async (req, res) => {
+    if (!req.actor.isOwner) return bounce(res, '/stock/orders', 'error', 'Only an owner can change away mode.');
+    try {
+      const on = req.body.on === '1';
+      const a = orders.setAway(on, { user: req.actor.name, until: String(req.body.until || '').trim() || null });
+      const text = on ? `${venueName ? `${venueName}: ` : ''}Away mode is ON (set by ${req.actor.name}${a.until ? `, until ${a.until}` : ''}). Orders can only be the app's suggestion and unusual ones are blocked.`
+        : `${venueName ? `${venueName}: ` : ''}Away mode is OFF (${req.actor.name}).`;
+      if (notifyOwners) await Promise.resolve(notifyOwners(text)).catch(() => {});
+      bounce(res, '/stock/orders', 'ok', on ? 'Away mode is on.' : 'Away mode is off.');
+    } catch (err) { bounce(res, '/stock/orders', 'error', err.message); }
+  });
+  // Owner-only: a heavy weekend adds a percentage to every line. A waiting order is re-sent for approval.
+  app.post('/stock/orders/:id/boost', inv, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!req.actor.isOwner) return bounce(res, `/stock/orders/${id}`, 'error', 'Only an owner can boost an order.');
+    try {
+      const before = orders.getOrder(id);
+      const o = orders.applyBoost(id, Number(req.body.pct), { note: String(req.body.note || '').trim().slice(0, 80), user: req.actor.name });
+      if (before && before.status === 'pending' && notifyOwners) {
+        const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0];
+        await Promise.resolve(notifyOwners(`${req.actor.name} changed the boost on this order. Earlier approvals no longer count.\n${orders.approvalText(o, `${proto}://${req.get('host')}/stock/orders/${id}`)}`)).catch(() => {});
+      }
+      bounce(res, `/stock/orders/${id}`, 'ok', o.boost_pct ? `Boosted +${o.boost_pct}%.` : 'Back to normal quantities.');
+    } catch (err) { bounce(res, `/stock/orders/${id}`, 'error', err.message); }
+  });
+
   app.get('/stock/orders/:id', inv, (req, res) => {
     const o = orders.getOrder(Number(req.params.id));
     if (!o) return bounce(res, '/stock/orders', 'error', 'Order not found.');
     const lineQty = (l) => (l.units_per_case && ['beer', 'cider'].includes(l.category) && l.units % l.units_per_case === 0 ? `${l.units / l.units_per_case} cs` : `${l.units} ${esc(l.unit_label)}`);
-    const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}</td><td class="num">${lineQty(l)}</td>
+    const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}${l.base_units != null && l.base_units !== l.units ? `<div class="muted" style="font-size:12px">normally ${l.base_units}</div>` : ''}</td><td class="num">${lineQty(l)}</td>
       <td class="num hide-sm">${l.unit_cost_cents != null ? money(Math.round(l.units * l.unit_cost_cents)) : '—'}</td></tr>`).join('');
     const btn = (action, label, cls = '', confirmMsg = '') => `<form method="POST" action="/stock/orders/${o.id}/${action}" style="display:inline"${confirmMsg ? ` onsubmit="return confirm('${confirmMsg}')"` : ''}><button type="submit" class="${cls}">${label}</button></form>`;
     const live = ['approved', 'placed'].includes(o.status);
@@ -793,7 +828,14 @@ ${actorNavHtml(req.actor)}
     page(req, res, `Order #${o.id} · ${o.vendor_name}`, `
       ${banner(req)}
       <p class="subtitle">Status: <strong>${esc(o.status)}</strong> · ${o.lines.length} items · about ${money(o.totalCents)}${o.unknownCost ? ` (+${o.unknownCost} with no cost)` : ''} · saved by ${esc(o.created_by || '')}</p>
+      ${o.boost_pct ? `<p class="subtitle"><strong>Heavy weekend +${o.boost_pct}%</strong>${o.boost_note ? ` (${esc(o.boost_note)})` : ''}. Normal quantities are shown under each line.</p>` : ''}
+      ${o.away_made ? '<p class="muted">Built while away mode was on: quantities are the app suggestion.</p>' : ''}
+      ${o.blocked ? `<div class="error-banner"><strong>Blocked.</strong> ${o.flagList.map((f) => esc(f.text)).join(' ')} This order cannot be approved.</div>`
+        : (o.flagList.length ? `<div class="error-banner"><strong>This looks unusual:</strong> ${o.flagList.map((f) => esc(f.text)).join(' ')}${o.approvals_needed > 1 ? ` It needs two different owners to approve${o.first_approver ? ` (${esc(o.first_approver)} has approved, one more needed)` : ''}.` : ''}</div>` : '')}
       <table class="stock"><tr><th>Product</th><th class="num">Qty</th><th class="num hide-sm">Est.</th></tr>${rows}</table>
+      ${['draft', 'pending'].includes(o.status) && req.actor.isOwner ? `<form method="POST" action="/stock/orders/${o.id}/boost" class="row-form">
+        <label>Busy weekend? <select name="pct">${[0, 25, 50, 100].map((n) => `<option value="${n}" ${Number(o.boost_pct || 0) === n ? 'selected' : ''}>${n ? `+${n}%` : 'normal'}</option>`).join('')}</select></label>
+        <input name="note" placeholder="why (e.g. July 4th weekend)" value="${esc(o.boost_note || '')}" /><button type="submit" class="secondary-btn">Apply</button></form>` : ''}
       ${confirmHtml}
       <h3>To send</h3>
       <p class="subtitle">${esc(METHODS[o.order_method] || '')}${o.order_day ? ` · ${esc(o.order_day)}` : ''}. Copy this into the email or portal, then mark it placed so next week's suggestions count it as on its way.</p>
