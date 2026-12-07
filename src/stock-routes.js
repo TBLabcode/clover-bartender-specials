@@ -1050,8 +1050,7 @@ ${actorNavHtml(req.actor)}
   }
 
   // ----- Recipes: menu items made of several products (bombs, cocktails) -----
-  const LIKELY_RECIPE = /\bbombs?\b|shot\b|spritz|mimosa|bloody|russian|long island|green tea|baby guinness|nip\b|upside|gatorade|margarita|mule|punch|cocktail|sour\b|old fashioned|mojito|martini|daiquiri|cosmo/i;
-  const { toServings, OZ_PER_SERVING } = require('./recipes');
+  const { toServings, OZ_PER_SERVING, LIKELY_RECIPE } = require('./recipes');
   // Ounces a recipe part uses, when it can be worked out (liquor/draft, or anything with a container size).
   const partOz = (c) => (OZ_PER_SERVING[c.category] ? c.servings * OZ_PER_SERVING[c.category]
     : (c.size_ml > 0 && c.servings_per_unit ? (c.servings / c.servings_per_unit) * c.size_ml / 29.5735 : null));

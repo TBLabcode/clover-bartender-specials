@@ -173,6 +173,19 @@ function makeRecipes(ledger, { venueName = '' } = {}) {
   return { submit, get, pending, pendingCount, recentFor, requestText, approve, deny, outcomeText, codeOf, currentText, partsText, toServings, MAX_INGREDIENTS };
 }
 
+// Menu items that probably need a recipe (more than one product goes into them). Used until menu groups are tagged.
+const LIKELY_RECIPE = /\bbombs?\b|shot\b|spritz|mimosa|bloody|russian|long island|green tea|baby guinness|nip\b|upside|gatorade|margarita|mule|punch|cocktail|sour\b|old fashioned|mojito|martini|daiquiri|cosmo/i;
+
+// Toast items still waiting on a recipe: tagged drink groups when those are set up, otherwise picked by name.
+function itemsNeedingRecipe(ledger) {
+  const has = new Set(ledger.listRecipes().map((r) => r.toast_item_name.toLowerCase()));
+  const groups = ledger.getRecipeGroups();
+  const items = ledger.listPosItems();
+  const anyTagged = items.some((m) => m.menu_groups);
+  return items.filter((m) => !has.has(m.toast_item_name.toLowerCase())
+    && (anyTagged ? ledger.itemGroups(m).some((g) => groups.includes(g)) : LIKELY_RECIPE.test(m.toast_item_name)));
+}
+
 // ---- the bartender's "add a drink" page ----
 const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -182,8 +195,10 @@ function mountBartender(app, { ledger, recipes, requireBartenderAuth, requireCur
 
   function pageHtml(req, { error = '', ok = '', form = {} } = {}) {
     const products = ledger.listProducts();
-    const known = ledger.listPosItems().map((m) => m.toast_item_name);
-    const withRecipe = new Set(ledger.listRecipes().map((r) => r.toast_item_name.toLowerCase()));
+    const waitingNames = new Set(recipes.pending().map((r) => r.item_name.toLowerCase()));
+    const needs = itemsNeedingRecipe(ledger).map((m) => m.toast_item_name).filter((n) => !waitingNames.has(n.toLowerCase())).sort((a, b) => a.localeCompare(b));
+    const chosen = String(form.itemName || '');
+    const typed = chosen && !needs.some((n) => n.toLowerCase() === chosen.toLowerCase());
     const opts = (sel) => '<option value="">—</option>' + Object.keys(LABELS).map((c) => {
       const list = products.filter((p) => p.category === c); if (!list.length) return '';
       return `<optgroup label="${LABELS[c]}">${list.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`;
@@ -202,9 +217,13 @@ function mountBartender(app, { ledger, recipes, requireBartenderAuth, requireCur
       ${error ? `<div class="error-banner">${esc(error)}</div>` : ''}${ok ? `<p style="color:#4cd37b">${esc(ok)}</p>` : ''}
       <p class="subtitle">Tell us what goes in a drink so stock counts stay right. An owner has to approve it before it counts. Liquor and draft can be entered in ounces (a standard pour is 1.5 oz); anything else in servings (one beer = 1). Leave out mixers we do not track.</p>
       <form method="POST" action="/drinks/new">
-        <label for="itemName">Drink name, exactly as it rings in Toast</label>
-        <input id="itemName" name="itemName" list="toastnames" maxlength="60" required value="${esc(form.itemName || '')}" />
-        <datalist id="toastnames">${known.filter((n) => !withRecipe.has(n.toLowerCase())).map((n) => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        <label for="itemPick">Which drink? <span class="subtitle">(${needs.length} still need a recipe)</span></label>
+        <select id="itemPick" name="itemPick" required onchange="document.getElementById('itemOther').style.display = this.value === '__other' ? 'block' : 'none'">
+          <option value="">Choose a drink…</option>
+          ${needs.map((n) => `<option value="${esc(n)}" ${chosen.toLowerCase() === n.toLowerCase() ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+          <option value="__other" ${typed ? 'selected' : ''}>Another drink (type its name)…</option>
+        </select>
+        <input id="itemOther" name="itemOther" maxlength="60" placeholder="Drink name, exactly as it rings in Toast" value="${typed ? esc(chosen) : ''}" style="display:${typed ? 'block' : 'none'};margin-top:6px" />
         <label>What goes in it</label>
         ${rows}
         <button type="submit">Send to the owners</button>
@@ -222,14 +241,15 @@ function mountBartender(app, { ledger, recipes, requireBartenderAuth, requireCur
     const ids = arr('productId'); const amts = arr('amount'); const units = arr('unit');
     const rows = ids.map((productId, i) => ({ productId, amount: amts[i], unit: units[i] }));
     try {
-      const r = recipes.submit({ itemName: req.body.itemName, parts: rows.filter((x) => x.productId), user: req.bartender.name });
+      const pick = String(req.body.itemPick || ''); const itemName = pick === '__other' ? req.body.itemOther : (pick || req.body.itemName);
+      const r = recipes.submit({ itemName, parts: rows.filter((x) => x.productId), user: req.bartender.name });
       const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0];
       if (notifyOwners) await Promise.resolve(notifyOwners(recipes.requestText(r, `${proto}://${req.get('host')}/stock/recipes`))).catch((e) => console.error('[recipes] notify failed:', e.message));
       res.redirect(`/drinks/new?ok=${encodeURIComponent(`Sent. ${r.item_name} will count once an owner approves it.`)}`);
     } catch (err) {
-      res.status(400).send(pageHtml(req, { error: err.message, form: { itemName: req.body.itemName, rows } }));
+      res.status(400).send(pageHtml(req, { error: err.message, form: { itemName: (String(req.body.itemPick || '') === '__other' ? req.body.itemOther : (req.body.itemPick || req.body.itemName)), rows } }));
     }
   });
 }
 
-module.exports = { makeRecipes, mountBartender, toServings, parseRecipeText, OZ_PER_SERVING };
+module.exports = { makeRecipes, mountBartender, LIKELY_RECIPE, itemsNeedingRecipe, toServings, parseRecipeText, OZ_PER_SERVING };
