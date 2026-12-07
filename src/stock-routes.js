@@ -201,7 +201,7 @@ ${actorNavHtml(req.actor)}
       <div class="row-form">
         <label>Cost per unit $ <input name="cost" type="number" step="0.01" min="0" value="${p.cost_cents_per_unit != null ? (p.cost_cents_per_unit / 100).toFixed(2) : ''}" class="qty" /></label>
         <label>Weekly par (units) <input name="par" type="number" step="0.1" min="0" value="${p.par_servings != null ? r1(p.par_servings / p.servings_per_unit) : ''}" class="qty" /></label>
-        <label title="So recipes can use ounces of a mixer, e.g. a Red Bull can is 8.4 oz">Size in oz (optional) <input name="sizeOz" type="number" step="0.01" min="0" value="${p.size_ml ? (p.size_ml / 29.5735).toFixed(2) : ''}" class="qty" /></label>
+        <label title="So recipes can use ounces of a mixer, e.g. a Red Bull can is 8.4 oz">Size in oz (optional) <input name="sizeOz" type="number" step="0.01" min="0" value="${p.size_ml ? r1(p.size_ml / 29.5735) : ''}" class="qty" /></label>
       </div>
       <button type="submit">${button}</button>
     </form>`;
@@ -356,6 +356,9 @@ ${actorNavHtml(req.actor)}
     const id = Number(req.params.id);
     try {
       const f = readProductFields(req.body);
+      // The form shows the size rounded to 0.1 oz; leave the stored size alone unless it was really changed.
+      const prev = ledger.getProduct(id);
+      if (prev && prev.size_ml && f.sizeMl && Math.abs(prev.size_ml / 29.5735 - Number(req.body.sizeOz)) < 0.06) f.sizeMl = prev.size_ml;
       if (!(f.servingsPerUnit > 0)) throw new Error('Servings per unit must be greater than zero.');
       ledger.updateProduct(id, { name: f.name, category: f.category, unitLabel: f.unitLabel, servingsPerUnit: f.servingsPerUnit, unitsPerCase: f.unitsPerCase, costCentsPerUnit: f.costCentsPerUnit, parServings: f.parServings, vendorId: f.vendorId, sizeMl: f.sizeMl });
       bounce(res, `/stock/products/${id}`, 'ok', 'Saved.');
@@ -986,12 +989,28 @@ ${actorNavHtml(req.actor)}
     : (c.size_ml > 0 && c.servings_per_unit ? (c.servings / c.servings_per_unit) * c.size_ml / 29.5735 : null));
   const ozText = (part) => { const oz = partOz(part); return oz != null ? `${r1(oz)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
 
+  // Flavored bombs ("Orange Bomb") share one recipe shape: 1 oz of that flavor of vodka + 2.5 oz Red Bull.
+  // The vodka is a generic "<Flavor> Vodka" product so the brand (Smirnoff, Pinnacle...) can change.
+  const NOT_FLAVORED = /^(j[aä]ger|jagermeister|car)$/i;
+  function bombFlavor(itemName) {
+    const m = String(itemName || '').trim().match(/^(.*?)\s+bombs?$/i);
+    return m && m[1] && !NOT_FLAVORED.test(m[1].trim()) ? m[1].trim() : null;
+  }
+  function flavorProduct(flavor, products) {
+    const lc = flavor.toLowerCase();
+    return products.find((p) => p.name.toLowerCase() === `${lc} vodka`) || products.find((p) => p.name.toLowerCase() === lc)
+      || bestProductMatch(`${flavor} vodka`, products.filter((p) => p.category === 'liquor')) || null;
+  }
+  const redBullProduct = (products) => products.find((p) => /^red bull$/i.test(p.name)) || null;
+
   app.get('/stock/recipes', inv, (req, res) => {
     const recipeList = ledger.listRecipes();
     const waiting = recipes ? recipes.pending() : [];
     const has = new Set(recipeList.map((r) => r.toast_item_name.toLowerCase()));
     const likely = ledger.listPosItems().filter((m) => LIKELY_RECIPE.test(m.toast_item_name) && !has.has(m.toast_item_name.toLowerCase()));
     const all = ledger.listPosItems().filter((m) => !has.has(m.toast_item_name.toLowerCase()));
+    const stockProducts = ledger.listProducts();
+    const missingBombVodkas = [...new Set(likely.map((m) => bombFlavor(m.toast_item_name)).filter((f) => f && !flavorProduct(f, stockProducts)).map((f) => `${f} Vodka`))];
     const rows = recipeList.map((r) => `<tr><td><a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a></td>
       <td class="muted">${r.parts.map(ozText).join(' + ')}</td></tr>`).join('');
     page(req, res, 'Recipes', `
@@ -1002,6 +1021,9 @@ ${actorNavHtml(req.actor)}
           <div class="muted" style="font-size:12px">asked by ${esc(w.requested_by)} · ${esc(w.code)}${cur ? ` · now: ${esc(cur)}` : ''}</div></td>
           <td class="num" style="white-space:nowrap">${req.actor.isOwner ? `<form method="POST" action="/stock/recipes/requests/${w.id}/approve" style="display:inline"><button type="submit">Approve</button></form>
             <form method="POST" action="/stock/recipes/requests/${w.id}/deny" style="display:inline"><button type="submit" class="secondary-btn">Decline</button></form>` : '<span class="muted">an owner decides</span>'}</td></tr>`; }).join('')}</table>` : ''}
+      ${missingBombVodkas.length ? `<div class="error-banner" style="background:none;border:1px solid rgba(128,128,128,.5)"><strong>Bomb vodkas not in your stock list yet:</strong> ${missingBombVodkas.map((n) => esc(n)).join(', ')}.
+        <form method="POST" action="/stock/recipes/bomb-products" style="display:inline"><button type="submit">Create them</button></form>
+        <div class="muted" style="font-size:12px">Each is one generic product (liquor, 17 servings a bottle), so it works whether you pour Smirnoff or Pinnacle. When an invoice arrives, link either brand to it.</div></div>` : ''}
       ${likely.length ? `<h3>Probably need a recipe (${likely.length})</h3>
         <p class="subtitle">Picked by name. Until each has a recipe, it depletes whatever single product it was linked to, which is probably wrong.</p>
         <table class="stock">${likely.map((m) => `<tr><td>${esc(m.toast_item_name)}</td><td class="num"><a href="/stock/recipes/edit?item=${encodeURIComponent(m.toast_item_name)}">Add recipe</a></td></tr>`).join('')}</table>` : ''}
@@ -1025,14 +1047,35 @@ ${actorNavHtml(req.actor)}
     app.post('/stock/recipes/requests/:id/deny', inv, settleRecipe('NO'));
   }
 
+  app.post('/stock/recipes/bomb-products', inv, (req, res) => {
+    try {
+      const have = new Set(ledger.listRecipes().map((r) => r.toast_item_name.toLowerCase()));
+      const products = ledger.listProducts(); const made = [];
+      for (const m of ledger.listPosItems()) {
+        const f = LIKELY_RECIPE.test(m.toast_item_name) && !have.has(m.toast_item_name.toLowerCase()) ? bombFlavor(m.toast_item_name) : null;
+        if (!f || flavorProduct(f, products.concat(made.map((n) => ({ name: n, category: 'liquor' }))))) continue;
+        const name = `${f} Vodka`; ledger.addProduct({ name, category: 'liquor', unitLabel: 'bottle', servingsPerUnit: 17 }); made.push(name);
+      }
+      bounce(res, '/stock/recipes', 'ok', made.length ? `Created: ${made.join(', ')}.` : 'Nothing to create.');
+    } catch (err) { bounce(res, '/stock/recipes', 'error', err.message); }
+  });
+
   app.get('/stock/recipes/edit', inv, (req, res) => {
     const name = String(req.query.item || '').trim();
     if (!name) return bounce(res, '/stock/recipes', 'error', 'Pick a menu item.');
     const item = ledger.listPosItems().find((m) => m.toast_item_name.toLowerCase() === name.toLowerCase());
     const parts = item ? ledger.recipeParts(item.id) : [];
     const products = ledger.listProducts().filter((p) => !(item && p.id === item.product_id && !parts.length && p.name.toLowerCase() === name.toLowerCase()));
-    const blank = Math.max(2, 5 - parts.length);
-    const rowsData = [...parts.map((c) => ({ pid: c.product_id, amt: partOz(c) != null ? Math.round(partOz(c) * 100) / 100 : r1(c.servings), unit: partOz(c) != null ? 'oz' : 'servings' })),
+    // A flavored bomb with no recipe yet starts from the standard one; every number can be changed.
+    const flavor = !parts.length ? bombFlavor(name) : null;
+    const fp = flavor ? flavorProduct(flavor, products) : null; const rb = flavor ? redBullProduct(products) : null;
+    const prefill = flavor ? [{ pid: fp ? fp.id : '', amt: 1, unit: 'oz' }, { pid: rb ? rb.id : '', amt: 2.5, unit: 'oz' }] : [];
+    const notes = [];
+    if (flavor && !fp) notes.push(`There is no "${flavor} Vodka" product yet. <a href="/stock/recipes">Create the bomb vodkas</a> first.`);
+    if (flavor && !rb) notes.push('There is no product named "Red Bull". Add it (a can) first.');
+    if (flavor && rb && !(rb.size_ml > 0)) notes.push(`Set the Red Bull can size (oz) on <a href="/stock/products/${rb.id}">its product page</a>, so 2.5 oz can be worked out.`);
+    const blank = Math.max(2, 5 - parts.length - prefill.length);
+    const rowsData = [...prefill, ...parts.map((c) => ({ pid: c.product_id, amt: partOz(c) != null ? Math.round(partOz(c) * 100) / 100 : r1(c.servings), unit: partOz(c) != null ? 'oz' : 'servings' })),
       ...Array.from({ length: blank }, () => ({ pid: '', amt: '', unit: 'oz' }))];
     const opts = (sel) => '<option value="">—</option>' + Object.keys(CATEGORY_LABELS).map((c) => {
       const list = products.filter((p) => p.category === c); if (!list.length) return '';
@@ -1041,6 +1084,7 @@ ${actorNavHtml(req.actor)}
     const placeholder = item ? ledger.getProduct(item.product_id) : null;
     page(req, res, `Recipe: ${name}`, `
       ${banner(req)}
+      ${flavor ? `<p class="subtitle"><strong>Standard bomb:</strong> 1 oz ${esc(flavor)} vodka + 2.5 oz Red Bull. Change anything that is different.</p>` : ''}${notes.map((n) => `<div class="error-banner">${n}</div>`).join('')}
       <p class="subtitle">What goes into one <strong>${esc(name)}</strong>. Liquor and draft can be entered in ounces (a standard pour is 1.5 oz); anything else in servings (a bottle of beer is 1 serving). Leave out ingredients you do not track.</p>
       <form method="POST" action="/stock/recipes/save">
         <input type="hidden" name="item" value="${esc(name)}" />
