@@ -974,7 +974,7 @@ ${actorNavHtml(req.actor)}
     : (c.size_ml > 0 && c.servings_per_unit ? (c.servings / c.servings_per_unit) * c.size_ml / 29.5735 : null));
   const ozText = (part) => { const oz = partOz(part); return oz != null ? `${r1(oz)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
 
-  // Flavored bombs ("Orange Bomb") share one recipe shape: 1 oz of that flavor of vodka + 2.5 oz Red Bull.
+  // Flavored bombs ("Orange Bomb") share one recipe shape: 1.5 oz of that flavor of vodka (the standard pour) + 2.5 oz Red Bull.
   // The vodka is a generic "<Flavor> Vodka" product so the brand (Smirnoff, Pinnacle...) can change.
   const NOT_FLAVORED = /^(j[aä]ger|jagermeister|car)$/i;
   function bombFlavor(itemName) {
@@ -1020,8 +1020,8 @@ ${actorNavHtml(req.actor)}
       <h3>Recipes (${recipeList.length})</h3>
       ${rows ? `<table class="stock">${rows}</table>` : '<p class="subtitle">None yet.</p>'}
       ${req.actor.isOwner ? `<details ${recipeList.length ? '' : 'open'}><summary><strong>Paste a list of recipes</strong></summary>
-        <p class="subtitle">One drink per line: <code>Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull</code>. Ounces work for liquor, draft, and anything with a can or bottle size on file; otherwise use servings (<code>1 serving</code>) or <code>1 can</code>. You see exactly what will be saved before anything changes.</p>
-        <form method="POST" action="/stock/recipes/paste"><textarea name="text" rows="8" style="width:100%" placeholder="Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull&#10;Baby Guinness = 1 oz Kahlua + 0.5 oz Baileys"></textarea><p><button type="submit">Check these recipes</button></p></form></details>
+        <p class="subtitle">One drink per line: <code>Orange Bomb = 1.5 oz Orange Vodka + 2.5 oz Red Bull</code>. Ounces work for liquor, draft, and anything with a can or bottle size on file; otherwise use servings (<code>1 serving</code>) or <code>1 can</code>. You see exactly what will be saved before anything changes.</p>
+        <form method="POST" action="/stock/recipes/paste"><textarea name="text" rows="8" style="width:100%" placeholder="Orange Bomb = 1.5 oz Orange Vodka + 2.5 oz Red Bull&#10;Baby Guinness = 1 oz Kahlua + 0.5 oz Baileys"></textarea><p><button type="submit">Check these recipes</button></p></form></details>
         <details><summary><strong>Which Toast menu groups are drinks?</strong></summary>
           <p class="subtitle">Upload Toast's <em>All levels.csv</em> from a Product Mix export so each item knows its menu group. Then tick the groups whose items need recipes.</p>
           <form method="POST" action="/stock/recipes/groups/import" enctype="multipart/form-data" class="row-form"><input type="file" name="csv" accept=".csv,text/csv" required /><button type="submit">Read menu groups</button></form>
@@ -1132,7 +1132,7 @@ ${actorNavHtml(req.actor)}
     // A flavored bomb with no recipe yet starts from the standard one; every number can be changed.
     const flavor = !parts.length ? bombFlavor(name) : null;
     const fp = flavor ? flavorProduct(flavor, products) : null; const rb = flavor ? redBullProduct(products) : null;
-    const prefill = flavor ? [{ pid: fp ? fp.id : '', amt: 1, unit: 'oz' }, { pid: rb ? rb.id : '', amt: 2.5, unit: 'oz' }] : [];
+    const prefill = flavor ? [{ pid: fp ? fp.id : '', amt: 1.5, unit: 'oz' }, { pid: rb ? rb.id : '', amt: 2.5, unit: 'oz' }] : [];
     const notes = [];
     if (flavor && !fp) notes.push(`There is no "${flavor} Vodka" product yet. <a href="/stock/recipes">Create the bomb vodkas</a> first.`);
     if (flavor && !rb) notes.push('There is no product named "Red Bull". Add it (a can) first.');
@@ -1147,7 +1147,7 @@ ${actorNavHtml(req.actor)}
     const placeholder = item ? ledger.getProduct(item.product_id) : null;
     page(req, res, `Recipe: ${name}`, `
       ${banner(req)}
-      ${flavor ? `<p class="subtitle"><strong>Standard bomb:</strong> 1 oz ${esc(flavor)} vodka + 2.5 oz Red Bull. Change anything that is different.</p>` : ''}${notes.map((n) => `<div class="error-banner">${n}</div>`).join('')}
+      ${flavor ? `<p class="subtitle"><strong>Standard bomb:</strong> 1.5 oz ${esc(flavor)} vodka + 2.5 oz Red Bull. Change anything that is different.</p>` : ''}${notes.map((n) => `<div class="error-banner">${n}</div>`).join('')}
       <p class="subtitle">What goes into one <strong>${esc(name)}</strong>. Liquor and draft can be entered in ounces (a standard pour is 1.5 oz); anything else in servings (a bottle of beer is 1 serving). Leave out ingredients you do not track.</p>
       <form method="POST" action="/stock/recipes/save">
         <input type="hidden" name="item" value="${esc(name)}" />

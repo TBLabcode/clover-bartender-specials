@@ -25,7 +25,7 @@ const round4 = (n) => Math.round(n * 10000) / 10000;
 const r1 = (n) => Math.round(n * 10) / 10;
 
 // Reads pasted recipe lines, one drink per line:
-//   Orange Bomb = 1 oz Orange Vodka + 2.5 oz Red Bull
+//   Orange Bomb = 1.5 oz Orange Vodka + 2.5 oz Red Bull
 // Ingredients are separated by + (or ; or ,). Amounts: oz, servings/each/shot (= 1 serving), or can/bottle/unit.
 // Returns [{ line, item, parts: [{ productId, name, servings, shown }], errors: [] }]; nothing is saved here.
 const FRACTION = /^(\d+)\s*\/\s*(\d+)$/;
