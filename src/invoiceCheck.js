@@ -13,11 +13,11 @@ function findInvoiceChanges(baseline, submitted) {
     const rows = submitted.filter((r) => String(r.originalIndex) === String(line.index));
     const expected = Math.trunc(line.drinks);
     if (rows.length === 0) {
-      changes.push({ type: 'removed', name: line.name, expected });
+      changes.push({ type: 'removed', name: line.name, expected, units: line.units });
       continue;
     }
     const entered = rows.reduce((sum, r) => sum + (Number.isFinite(r.drinks) ? r.drinks : 0), 0);
-    if (entered !== expected) changes.push({ type: 'changed', name: line.name, expected, entered });
+    if (entered !== expected) changes.push({ type: 'changed', name: line.name, expected, entered, units: line.units });
   }
 
   for (const r of submitted) {
@@ -38,14 +38,15 @@ function formatInvoiceAlert(who, changes) {
   if (changes === null) {
     return `Inventory alert: ${name} added inventory from an invoice, but the original invoice reading wasn't found, so the amounts couldn't be checked against it.`;
   }
+  const invoiceQty = (c) => (c.units ? `${c.units} (${c.expected} drinks)` : `${c.expected} drinks`);
   const lines = changes.map((c) => {
-    if (c.type === 'changed') return `${c.name}: invoice ${c.expected}, entered ${c.entered}`;
-    if (c.type === 'removed') return `${c.name}: invoice ${c.expected}, left off`;
-    return `${c.name}: not on invoice, added ${c.entered}`;
+    if (c.type === 'changed') return `${c.name}: invoice ${invoiceQty(c)}, changed to ${c.entered} drinks`;
+    if (c.type === 'removed') return `${c.name}: invoice ${invoiceQty(c)}, left off (0)`;
+    return `${c.name}: not on invoice, added ${c.entered} drinks`;
   });
   const shown = lines.slice(0, MAX_LINES_IN_TEXT);
   if (lines.length > shown.length) shown.push(`+${lines.length - shown.length} more`);
-  return `Inventory alert: ${name} changed invoice amounts (drinks):\n${shown.join('\n')}`;
+  return `Inventory alert: ${name} uploaded an invoice and changed amounts:\n${shown.join('\n')}`;
 }
 
 module.exports = { findInvoiceChanges, formatInvoiceAlert };
