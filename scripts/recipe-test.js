@@ -33,4 +33,12 @@ const idle = makeIdle(L); const c = idle.candidates({ days: 1, nowMs: Date.now()
 let t = 0; try { L.setRecipe('X', [{ productId: jam, servings: 0 }]); } catch (e) { t++; } try { L.setRecipe('', [{ productId: jam, servings: 1 }]); } catch (e) { t++; } ok(t === 2, 'zero amounts and missing names are refused');
 L.setRecipe('Baby Guinness', []); ok(L.listRecipes().every((x) => x.toast_item_name !== 'Baby Guinness'), 'an empty recipe removes it');
 const w = require('../src/ledger').open(':memory:'); const wp = w.addProduct({ name: 'A', category: 'liquor', servingsPerUnit: 1 }); w.mapPosItem('Q', wp, 1); w.setRecipe('Q', [{ productId: wp, servings: 1 }]); w.resetBeforeCount(); ok(w.listRecipes().length === 0 && w.listProducts().length === 0, 'start over clears recipes too');
+// mixers in ounces: a Red Bull can is 8.4 oz, 2.5 oz is about 0.3 of a can
+const { toServings } = require('../src/recipes');
+const rb = L.addProduct({ name: 'Red Bull', category: 'other', unitLabel: 'can', servingsPerUnit: 1 });
+let thrown = false; try { toServings(L.getProduct(rb), 2.5, 'oz'); } catch (e) { thrown = /no container size/.test(e.message); } ok(thrown, 'ounces of a mixer with no size on file are refused with a hint');
+L.updateProduct(rb, { sizeMl: Math.round(8.4 * 29.5735) });
+ok(Math.abs(toServings(L.getProduct(rb), 2.5, 'oz') - 2.5 / 8.4) < 0.002, '2.5 oz of Red Bull (8.4 oz can) is about 0.3 of a can');
+L.setRecipe('Orange Bomb Test', [{ productId: vod, servings: 1 / 1.5 }, { productId: rb, servings: toServings(L.getProduct(rb), 2.5, 'oz') }]);
+const ob = L.listRecipes().find((r) => r.toast_item_name === 'Orange Bomb Test'); ok(ob && ob.parts.length === 2 && ob.parts[1].size_ml > 0, 'recipe part carries the container size for display');
 console.log(fails ? `\n${fails} FAILED` : '\nall recipe checks passed'); process.exit(fails ? 1 : 0);

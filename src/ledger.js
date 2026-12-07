@@ -469,7 +469,7 @@ function makeLedger(db) {
   const unmapPosItem = (id) => db.prepare('DELETE FROM pos_items WHERE id = ?').run(id);
 
   // ---------- recipes ----------
-  const recipeParts = (posItemId) => db.prepare(`SELECT c.id, c.product_id, c.servings, p.name AS product_name, p.category, p.servings_per_unit
+  const recipeParts = (posItemId) => db.prepare(`SELECT c.id, c.product_id, c.servings, p.name AS product_name, p.category, p.servings_per_unit, p.size_ml
     FROM pos_item_components c JOIN products p ON p.id = c.product_id WHERE c.pos_item_id = ? ORDER BY c.id`).all(posItemId);
   const listRecipes = () => db.prepare(`SELECT pi.id, pi.toast_item_name, pi.product_id FROM pos_items pi
     WHERE EXISTS (SELECT 1 FROM pos_item_components c WHERE c.pos_item_id = pi.id) ORDER BY lower(pi.toast_item_name)`).all()

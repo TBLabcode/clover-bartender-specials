@@ -14,8 +14,10 @@ function toServings(product, amount, unit) {
   if (n > 50) throw new Error('That amount looks too large. Check the number.');
   if (unit !== 'oz') return n;
   const per = OZ_PER_SERVING[product.category];
-  if (!per) throw new Error(`${product.name} is counted in servings (or bottles), not ounces. Switch the unit to "servings".`);
-  return n / per;
+  if (per) return n / per;
+  // A mixer or anything else with a known container size (e.g. a Red Bull can) can be used in ounces too.
+  if (product.size_ml > 0) return (n * 29.5735 / product.size_ml) * (product.servings_per_unit || 1);
+  throw new Error(`${product.name} has no container size on file, so ounces can't be worked out. Enter its size in oz on its product page, or use "servings".`);
 }
 const round4 = (n) => Math.round(n * 10000) / 10000;
 const r1 = (n) => Math.round(n * 10) / 10;
@@ -29,7 +31,10 @@ function makeRecipes(ledger, { venueName = '' } = {}) {
   function partsText(parts) {
     return parts.map((p) => {
       const per = OZ_PER_SERVING[p.category];
-      return per ? `${r1(p.servings * per)} oz ${p.name}` : `${r1(p.servings)} ${p.name}`;
+      if (per) return `${r1(p.servings * per)} oz ${p.name}`;
+      const prod = p.productId ? ledger.getProduct(p.productId) : null;
+      if (prod && prod.size_ml > 0 && prod.servings_per_unit) return `${r1(p.servings / prod.servings_per_unit * prod.size_ml / 29.5735)} oz ${p.name}`;
+      return `${r1(p.servings)} ${p.name}`;
     }).join(' + ');
   }
   function hydrate(row) {
@@ -51,7 +56,7 @@ function makeRecipes(ledger, { venueName = '' } = {}) {
     const item = ledger.listPosItems().find((m) => m.toast_item_name.toLowerCase() === String(itemName).toLowerCase());
     if (!item) return null;
     const parts = ledger.recipeParts(item.id);
-    if (parts.length) return partsText(parts.map((c) => ({ name: c.product_name, category: c.category, servings: c.servings })));
+    if (parts.length) return partsText(parts.map((c) => ({ productId: c.product_id, name: c.product_name, category: c.category, servings: c.servings })));
     const prod = ledger.getProduct(item.product_id);
     return prod ? `${r1(item.servings_per_sale)} serving${item.servings_per_sale === 1 ? '' : 's'} of ${prod.name}` : null;
   }

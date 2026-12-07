@@ -201,6 +201,7 @@ ${actorNavHtml(req.actor)}
       <div class="row-form">
         <label>Cost per unit $ <input name="cost" type="number" step="0.01" min="0" value="${p.cost_cents_per_unit != null ? (p.cost_cents_per_unit / 100).toFixed(2) : ''}" class="qty" /></label>
         <label>Weekly par (units) <input name="par" type="number" step="0.1" min="0" value="${p.par_servings != null ? r1(p.par_servings / p.servings_per_unit) : ''}" class="qty" /></label>
+        <label title="So recipes can use ounces of a mixer, e.g. a Red Bull can is 8.4 oz">Size in oz (optional) <input name="sizeOz" type="number" step="0.01" min="0" value="${p.size_ml ? (p.size_ml / 29.5735).toFixed(2) : ''}" class="qty" /></label>
       </div>
       <button type="submit">${button}</button>
     </form>`;
@@ -213,6 +214,7 @@ ${actorNavHtml(req.actor)}
       costCentsPerUnit: b.cost !== '' && b.cost != null ? Math.round(parseFloat(b.cost) * 100) : null,
       parServings: b.par !== '' && b.par != null ? Number(b.par) * spu : null,
       vendorId: b.vendorId ? Number(b.vendorId) : null,
+      sizeMl: b.sizeOz !== '' && b.sizeOz != null && Number(b.sizeOz) > 0 ? Math.round(Number(b.sizeOz) * 29.5735) : null,
     };
   }
 
@@ -355,7 +357,7 @@ ${actorNavHtml(req.actor)}
     try {
       const f = readProductFields(req.body);
       if (!(f.servingsPerUnit > 0)) throw new Error('Servings per unit must be greater than zero.');
-      ledger.updateProduct(id, { name: f.name, category: f.category, unitLabel: f.unitLabel, servingsPerUnit: f.servingsPerUnit, unitsPerCase: f.unitsPerCase, costCentsPerUnit: f.costCentsPerUnit, parServings: f.parServings, vendorId: f.vendorId });
+      ledger.updateProduct(id, { name: f.name, category: f.category, unitLabel: f.unitLabel, servingsPerUnit: f.servingsPerUnit, unitsPerCase: f.unitsPerCase, costCentsPerUnit: f.costCentsPerUnit, parServings: f.parServings, vendorId: f.vendorId, sizeMl: f.sizeMl });
       bounce(res, `/stock/products/${id}`, 'ok', 'Saved.');
     } catch (err) { bounce(res, `/stock/products/${id}`, 'error', /UNIQUE/.test(err.message) ? 'Another product already has that name.' : err.message); }
   });
@@ -979,7 +981,10 @@ ${actorNavHtml(req.actor)}
   // ----- Recipes: menu items made of several products (bombs, cocktails) -----
   const LIKELY_RECIPE = /bomb|shot\b|spritz|mimosa|bloody|russian|long island|green tea|baby guinness|nip\b|upside|gatorade|margarita|mule|punch|cocktail|sour\b|old fashioned|mojito|martini|daiquiri|cosmo/i;
   const { toServings, OZ_PER_SERVING } = require('./recipes');
-  const ozText = (part) => { const per = OZ_PER_SERVING[part.category]; return per ? `${r1(part.servings * per)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
+  // Ounces a recipe part uses, when it can be worked out (liquor/draft, or anything with a container size).
+  const partOz = (c) => (OZ_PER_SERVING[c.category] ? c.servings * OZ_PER_SERVING[c.category]
+    : (c.size_ml > 0 && c.servings_per_unit ? (c.servings / c.servings_per_unit) * c.size_ml / 29.5735 : null));
+  const ozText = (part) => { const oz = partOz(part); return oz != null ? `${r1(oz)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
 
   app.get('/stock/recipes', inv, (req, res) => {
     const recipeList = ledger.listRecipes();
@@ -1027,7 +1032,7 @@ ${actorNavHtml(req.actor)}
     const parts = item ? ledger.recipeParts(item.id) : [];
     const products = ledger.listProducts().filter((p) => !(item && p.id === item.product_id && !parts.length && p.name.toLowerCase() === name.toLowerCase()));
     const blank = Math.max(2, 5 - parts.length);
-    const rowsData = [...parts.map((c) => ({ pid: c.product_id, amt: OZ_PER_SERVING[c.category] ? r1(c.servings * OZ_PER_SERVING[c.category]) : r1(c.servings), unit: OZ_PER_SERVING[c.category] ? 'oz' : 'servings' })),
+    const rowsData = [...parts.map((c) => ({ pid: c.product_id, amt: partOz(c) != null ? Math.round(partOz(c) * 100) / 100 : r1(c.servings), unit: partOz(c) != null ? 'oz' : 'servings' })),
       ...Array.from({ length: blank }, () => ({ pid: '', amt: '', unit: 'oz' }))];
     const opts = (sel) => '<option value="">—</option>' + Object.keys(CATEGORY_LABELS).map((c) => {
       const list = products.filter((p) => p.category === c); if (!list.length) return '';
