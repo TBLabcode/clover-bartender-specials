@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const { makeOrders } = require('./orders');
+const { findStockInvoiceChanges, formatStockInvoiceAlert } = require('./stockInvoiceCheck');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const INVOICE_DIR = path.join(DATA_DIR, 'invoices');
@@ -387,6 +388,17 @@ ${actorNavHtml(req.actor)}
       fs.mkdirSync(INVOICE_DIR, { recursive: true });
       const token = crypto.randomBytes(8).toString('hex');
       fs.writeFileSync(path.join(INVOICE_DIR, `${token}.jpg`), buffer);
+      // What the invoice itself says, line by line, kept on the server so
+      // /stock/receive/confirm can tell the owners about any change made on
+      // the review screen (the form can't be used to rewrite it).
+      fs.writeFileSync(path.join(INVOICE_DIR, `${token}.json`), JSON.stringify({
+        uploadedBy: req.actor.name,
+        lines: lines.map((l) => ({
+          name: l.displayName || l.name,
+          units: Number(l.count),
+          unitCostCents: l.lineTotal != null && l.count > 0 ? Math.round((l.lineTotal / l.count) * 100) : null,
+        })),
+      }));
 
       const first = lines[0] || {};
       const vendor = req.body.vendor || first.vendor || '';
@@ -422,7 +434,7 @@ ${actorNavHtml(req.actor)}
       }).join('');
 
       page(req, res, 'Review invoice', `
-        <p class="subtitle">Check every line. Matches come from this vendor's earlier invoices where possible.</p>
+        <p class="subtitle">Check every line. Matches come from this vendor's earlier invoices where possible.${req.actor.isOwner ? '' : ' Any change you make to the invoice amounts is reported to the owners.'}</p>
         <form method="POST" action="/stock/receive/confirm" id="rf">
           <input type="hidden" name="token" value="${token}" />
           ${req.body.priceOnly === '1' ? '<input type="hidden" name="priceOnly" value="1" /><p class="pos">Prices only: stock will not change.</p>' : ''}
@@ -444,7 +456,7 @@ ${actorNavHtml(req.actor)}
     }
   });
 
-  app.post('/stock/receive/confirm', inv, (req, res) => {
+  app.post('/stock/receive/confirm', inv, async (req, res) => {
     const b = req.body;
     const arr = (k) => [].concat(b[k] || []);
     const token = String(b.token || '');
@@ -474,6 +486,30 @@ ${actorNavHtml(req.actor)}
         imagePath: `invoices/${token}.jpg`, lines, user: req.actor.name, priceOnly: b.priceOnly === '1',
       });
       for (const a of aliasJobs) ledger.rememberAlias({ productId: a.line.productId, vendorName: vendor, alias: a.alias });
+
+      // Safeguard: tell the owners if an employee's confirmed quantities or
+      // prices differ from what the invoice said. Never blocks the update.
+      try {
+        if (!req.actor.isOwner && notifyOwners) {
+          let baseline = null;
+          try { baseline = JSON.parse(fs.readFileSync(path.join(INVOICE_DIR, `${token}.json`), 'utf8')); } catch (e) { baseline = null; }
+          const products = ledger.listProducts();
+          const rows = ids.map((id, i) => ({
+            skipped: !id,
+            name: id === 'new' ? newName[i] : ((products.find((p) => p.id === Number(id)) || {}).name || ''),
+            units: Number(units[i]),
+            unitCostCents: costs[i] !== '' && costs[i] != null ? Math.round(parseFloat(costs[i]) * 100) : null,
+          }));
+          const changes = baseline ? findStockInvoiceChanges(baseline, rows) : null;
+          if (changes === null || changes.length) {
+            const alertText = formatStockInvoiceAlert(req.actor.name, vendor, changes);
+            console.warn(`[inventory] ${alertText.replace(/\n/g, ' | ')}`);
+            await Promise.resolve(notifyOwners(alertText)).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.error('Invoice check failed:', err.message);
+      }
       const created = out.summary.filter((x) => x.created).length;
       const summary = out.summary.map((s) => `${esc(s.name)}: +${s.units} (now ${r1(s.stock)} servings)`).join('<br>');
       page(req, res, b.priceOnly === '1' ? 'Invoice recorded' : 'Added to stock', `<p class="pos">Invoice recorded${b.priceOnly === '1' ? ' (prices only, stock unchanged)' : ''}${created ? `, ${created} new product${created === 1 ? '' : 's'} created` : ''}.</p><p>${summary}</p>
