@@ -91,6 +91,24 @@ CREATE TABLE IF NOT EXISTS product_aliases (
   UNIQUE(vendor_id, alias)
 );
 
+-- A vendor's own item number for a product (LBD's 5-digit code, a DSDLink product ID). One product can have
+-- several (Tito's 750 ml, 1 L and 1.75 L); the preferred one is what weekly orders use.
+CREATE TABLE IF NOT EXISTS product_skus (
+  id INTEGER PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  vendor_id INTEGER NOT NULL REFERENCES vendors(id),
+  sku TEXT NOT NULL,
+  description TEXT,                              -- the vendor's printed name
+  size TEXT,
+  units_per_case INTEGER,
+  unit_cost_cents INTEGER,                       -- the vendor's last known price for one bottle/unit
+  preferred INTEGER NOT NULL DEFAULT 0,
+  times_ordered INTEGER NOT NULL DEFAULT 0,
+  last_ordered TEXT,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(vendor_id, sku)
+);
+
 CREATE TABLE IF NOT EXISTS invoices (
   id INTEGER PRIMARY KEY,
   vendor_id INTEGER REFERENCES vendors(id),
@@ -568,6 +586,31 @@ function makeLedger(db) {
     return row || null;
   }
 
+  // ---------- vendor SKUs ----------
+  function upsertSku({ productId, vendorName, sku, description = null, size = null, unitsPerCase = null, unitCostCents = null, preferred = false, timesOrdered = 0, lastOrdered = null }) {
+    const code = String(sku || '').trim();
+    if (!code) throw new Error('A SKU needs a code.');
+    const vendorId = ensureVendor(vendorName);
+    db.prepare(`INSERT INTO product_skus (product_id, vendor_id, sku, description, size, units_per_case, unit_cost_cents, preferred, times_ordered, last_ordered, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(vendor_id, sku) DO UPDATE SET product_id = excluded.product_id, description = excluded.description, size = excluded.size,
+        units_per_case = excluded.units_per_case, unit_cost_cents = excluded.unit_cost_cents, preferred = excluded.preferred,
+        times_ordered = excluded.times_ordered, last_ordered = excluded.last_ordered, updated_at = excluded.updated_at`)
+      .run(productId, vendorId, code, description, size, unitsPerCase, unitCostCents, preferred ? 1 : 0, timesOrdered, lastOrdered, Date.now());
+    rememberAlias({ productId, vendorName, alias: code });
+  }
+  const skusFor = (productId) => db.prepare(`SELECT s.*, v.name AS vendor_name FROM product_skus s JOIN vendors v ON v.id = s.vendor_id
+    WHERE s.product_id = ? ORDER BY s.preferred DESC, s.times_ordered DESC, s.sku`).all(productId);
+  function skuByCode(vendorName, sku) {
+    const code = String(sku || '').trim();
+    if (!code || !vendorName) return null;
+    return db.prepare(`SELECT s.*, p.name AS product_name FROM product_skus s JOIN vendors v ON v.id = s.vendor_id JOIN products p ON p.id = s.product_id
+      WHERE v.name = ? AND s.sku = ?`).get(vendorName, code) || null;
+  }
+  const skuCount = (vendorName) => db.prepare('SELECT COUNT(*) AS n FROM product_skus s JOIN vendors v ON v.id = s.vendor_id WHERE v.name = ?').get(vendorName).n;
+  const preferredSku = (productId, vendorId) => db.prepare(`SELECT * FROM product_skus WHERE product_id = ? AND vendor_id = ?
+    ORDER BY preferred DESC, times_ordered DESC, sku LIMIT 1`).get(productId, vendorId) || null;
+
   // ---------- counts (opening balance and audits) ----------
   function startCount({ kind, user = null, blind = true }) {
     if (!['opening', 'audit'].includes(kind)) throw new Error('Count kind must be opening or audit.');
@@ -785,7 +828,7 @@ function makeLedger(db) {
     if (db.prepare("SELECT 1 FROM counts WHERE status = 'finalized'").get()) throw new Error('A count has already been finalized, so the data can no longer be wiped. Archive items instead.');
     db.transaction(() => {
       for (const t of ['order_issues', 'order_confirmation_lines', 'order_confirmations', 'order_lines', 'orders', 'idle_requests', 'sales_import_lines', 'sales_imports',
-        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'recipe_requests', 'pos_item_components', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
+        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_skus', 'product_aliases', 'invoices', 'recipe_requests', 'pos_item_components', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
     })();
   }
 
@@ -830,7 +873,7 @@ function makeLedger(db) {
     recordMovement, stockOf,
     mapPosItem, listPosItems, unmapPosItem, tagMenuGroups, itemGroups, menuGroups, getRecipeGroups, setRecipeGroups, setRecipe, listRecipes, recipeParts, recipesUsing,
     importSales, applyPendingSales, pendingSales, ignorePosItem, listIgnored, resetBeforeCount, undoSalesImport, listSalesImports, lastFinalizedCount, lastSalesImport,
-    receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias,
+    receiveInvoice, listInvoices, getInvoice, rememberAlias, findByAlias, upsertSku, skusFor, skuByCode, skuCount, preferredSku,
     startCount, saveCountLine, clearCountLine, getCount, previewCount, finalizeCount, cancelCount, openCount, hasOpeningBalance, listCounts,
   };
 }

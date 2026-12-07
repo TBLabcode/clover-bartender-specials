@@ -325,6 +325,7 @@ ${actorNavHtml(req.actor)}
       ${banner(req)}
       <p class="subtitle">On hand: ${esc(unitsText(ledger.stockOf(p.id), p))}</p>
       ${productForm(p, `/stock/products/${p.id}`, 'Save changes')}
+      ${(() => { const sk = ledger.skusFor(p.id); return sk.length ? `<h3>Vendor SKUs</h3><table class="stock">${sk.map((k) => `<tr><td>${esc(k.vendor_name)}</td><td><strong>${esc(k.sku)}</strong>${k.preferred ? ' <span class="muted">(used on orders)</span>' : ''}</td><td>${esc(k.description || '')} ${esc(k.size || '')}</td><td class="num">${k.unit_cost_cents != null ? '$' + (k.unit_cost_cents / 100).toFixed(2) : ''}${k.units_per_case ? ` <span class="muted">· ${k.units_per_case}/case</span>` : ''}</td></tr>`).join('')}</table>` : ''; })()}
       <h3>Toast items that use this product</h3>
       ${pos.length ? pos.map((m) => `<form method="POST" action="/stock/pos/${m.id}/delete" class="row-form"><span>${esc(m.toast_item_name)} <span class="muted">· ${m.servings_per_sale} serving${m.servings_per_sale === 1 ? '' : 's'} per sale</span></span><button type="submit" class="secondary-btn">Unlink</button></form>`).join('') : '<p class="subtitle">None linked yet, so sales will not reduce this product.</p>'}
       ${inRecipes.length ? `<h3>Used in recipes</h3><p class="subtitle">${inRecipes.map((r) => `<a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a>`).join(', ')}</p>` : ''}
@@ -395,12 +396,20 @@ ${actorNavHtml(req.actor)}
 
       const rowsHtml = lines.map((line, i) => {
         const lookup = line.displayName || line.name;
-        const known = ledger.findByAlias(vendor, line.code) || ledger.findByAlias(vendor, line.name) || bestProductMatch(lookup, products);
+        const bySku = line.code ? ledger.skuByCode(vendor, line.code) : null;
+        const nameMatch = ledger.findByAlias(vendor, line.name) || bestProductMatch(lookup, products);
+        const known = (bySku && products.find((p) => p.id === bySku.product_id)) || ledger.findByAlias(vendor, line.code) || nameMatch;
         const g = guessProduct(lookup, '', line.sizeMl, line.kegSize);
         const unitCost = line.lineTotal != null && line.count > 0 ? (line.lineTotal / line.count).toFixed(2) : '';
+        const checks = [];
+        if (bySku) {
+          checks.push(`<span class="pos">SKU ${esc(line.code)} is ${esc(bySku.product_name)}${bySku.description ? ` (${esc(bySku.description)})` : ''}.</span>`);
+          if (nameMatch && nameMatch.id !== bySku.product_id) checks.push(`<span class="error-banner" style="display:block">The printed name looks like ${esc(nameMatch.name)}, but the SKU is ${esc(bySku.product_name)}. Check this line.</span>`);
+          if (bySku.unit_cost_cents && unitCost && Math.abs(parseFloat(unitCost) * 100 - bySku.unit_cost_cents) / bySku.unit_cost_cents > 0.1) checks.push(`<span class="error-banner" style="display:block">Price check: $${unitCost} each, but the last known price was $${(bySku.unit_cost_cents / 100).toFixed(2)}.</span>`);
+        } else if (line.code && ledger.skuCount(vendor) > 0) checks.push(`<span class="error-banner" style="display:block">SKU ${esc(line.code)} is not one of ${esc(vendor)}'s known items. Make sure it is the right product.</span>`);
         return `<div class="item-row" style="border-top:1px solid rgba(128,128,128,.3);padding:10px 0">
           <div class="muted">${esc(line.name)}${line.code ? ` · code ${esc(line.code)}` : ''}${line.caseCount ? ` · ${line.caseCount} case × ${line.unitsPerCase}` : ''}</div>
-          <input type="hidden" name="rawName" value="${esc(line.name)}" /><input type="hidden" name="code" value="${esc(line.code || '')}" />
+          ${checks.join('')}<input type="hidden" name="rawName" value="${esc(line.name)}" /><input type="hidden" name="code" value="${esc(line.code || '')}" />
           <div class="row-form"><select name="productId" class="pick">${options(known ? known.id : 'new')}</select>
             <label>Received <input name="units" type="number" step="0.01" min="0" value="${line.count}" class="qty" /> ${esc(known ? known.unit_label : g.unitLabel)}s</label>
             <label>Cost each $ <input name="unitCost" type="number" step="0.01" min="0" value="${unitCost}" class="qty" /></label></div>
@@ -655,7 +664,36 @@ ${actorNavHtml(req.actor)}
     page(req, res, `Products from ${v.name}`, `
       ${banner(req)}
       <p class="subtitle">Tick everything ${esc(v.name)} supplies. Ticking a product that another vendor has moves it here.</p>
-      <form method="POST" action="/stock/vendors/${v.id}/products">${sections}<p><button type="submit">Save</button></p></form>`, { current: 'vendors' });
+      <form method="POST" action="/stock/vendors/${v.id}/products">${sections}<p><button type="submit">Save</button></p></form>
+      <details><summary><strong>SKUs</strong> <span class="muted">(${ledger.skuCount(v.name)} saved)</span></summary>
+        <p class="subtitle">Upload a CSV with the columns <code>sku, product, description, size, per case, price, preferred, orders, last ordered</code>. Each SKU is linked to the product with that exact name. Invoices and order confirmations are checked against these, and orders print the SKU.</p>
+        <form method="POST" action="/stock/vendors/${v.id}/skus" enctype="multipart/form-data"><input type="file" name="csv" accept=".csv,text/csv" required /> <button type="submit">Import SKUs</button></form></details>`, { current: 'vendors' });
+  });
+
+  app.post('/stock/vendors/:id/skus', inv, upload.single('csv'), (req, res) => {
+    const id = Number(req.params.id); const back = `/stock/vendors/${id}/products`;
+    if (!req.actor.isOwner) return bounce(res, back, 'error', 'Only an owner can import SKUs.');
+    const v = ledger.getVendor(id);
+    if (!v) return bounce(res, '/stock/vendors', 'error', 'Vendor not found.');
+    if (!req.file) return bounce(res, back, 'error', 'Choose the SKU CSV first.');
+    const rows = parseCsv(req.file.buffer.toString('utf8'));
+    const head = (rows.shift() || []).map((h) => h.trim().toLowerCase());
+    const col = (n) => head.indexOf(n);
+    if (col('sku') < 0 || col('product') < 0) return bounce(res, back, 'error', 'The CSV needs "sku" and "product" columns.');
+    const byName = new Map(ledger.listProducts({ includeArchived: true }).map((p) => [p.name.trim().toLowerCase(), p]));
+    let saved = 0; const missing = new Set();
+    for (const r of rows) {
+      const val = (n) => (col(n) >= 0 ? String(r[col(n)] || '').trim() : '');
+      if (!val('sku')) continue;
+      const prod = byName.get(val('product').toLowerCase());
+      if (!prod) { missing.add(val('product')); continue; }
+      const price = parseFloat(val('price').replace(/[$,]/g, ''));
+      ledger.upsertSku({ productId: prod.id, vendorName: v.name, sku: val('sku'), description: val('description') || null, size: val('size') || null,
+        unitsPerCase: parseInt(val('per case'), 10) || null, unitCostCents: Number.isFinite(price) ? Math.round(price * 100) : null,
+        preferred: /^(1|yes|true|y)$/i.test(val('preferred')), timesOrdered: parseInt(val('orders'), 10) || 0, lastOrdered: val('last ordered') || null });
+      saved++;
+    }
+    bounce(res, back, 'ok', `Saved ${saved} SKUs for ${v.name}.${missing.size ? ` No product with these names yet (skipped): ${[...missing].slice(0, 12).join(', ')}${missing.size > 12 ? '…' : ''}.` : ''}`);
   });
 
   app.post('/stock/vendors/:id/products', inv, (req, res) => {
@@ -800,7 +838,7 @@ ${actorNavHtml(req.actor)}
     const o = orders.getOrder(Number(req.params.id));
     if (!o) return bounce(res, '/stock/orders', 'error', 'Order not found.');
     const lineQty = (l) => (l.units_per_case && ['beer', 'cider'].includes(l.category) && l.units % l.units_per_case === 0 ? `${l.units / l.units_per_case} cs` : `${l.units} ${esc(l.unit_label)}`);
-    const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}${l.base_units != null && l.base_units !== l.units ? `<div class="muted" style="font-size:12px">normally ${l.base_units}</div>` : ''}</td><td class="num">${lineQty(l)}</td>
+    const rows = o.lines.map((l) => `<tr><td>${esc(l.name)}${l.sku ? ` <span class="muted">· item ${esc(l.sku)}</span>` : ''}${l.base_units != null && l.base_units !== l.units ? `<div class="muted" style="font-size:12px">normally ${l.base_units}</div>` : ''}</td><td class="num">${lineQty(l)}</td>
       <td class="num hide-sm">${l.unit_cost_cents != null ? money(Math.round(l.units * l.unit_cost_cents)) : '—'}</td></tr>`).join('');
     const btn = (action, label, cls = '', confirmMsg = '') => `<form method="POST" action="/stock/orders/${o.id}/${action}" style="display:inline"${confirmMsg ? ` onsubmit="return confirm('${confirmMsg}')"` : ''}><button type="submit" class="${cls}">${label}</button></form>`;
     const live = ['approved', 'placed'].includes(o.status);

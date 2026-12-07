@@ -1,0 +1,20 @@
+// Run: node scripts/sku-test.js  — vendor SKUs: stored per product, shown on orders, usable as invoice aliases.
+const { makeOrders } = require('../src/orders'); const ledgerMod = require('../src/ledger');
+let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
+const ledger = ledgerMod.open(':memory:');
+const orders = makeOrders(ledger, { mailer: { sendMail: async () => ({ ok: true }) }, venueName: 'D&D', ownerCount: () => 2 });
+const vid = ledger.upsertVendor({ name: 'LBD', repEmail: null });
+const jam = ledger.addProduct({ name: 'Jameson', category: 'liquor', unitLabel: 'bottle', unitsPerCase: 12, servingsPerUnit: 17, costCentsPerUnit: 3270, parServings: 204, vendorId: vid });
+const tit = ledger.addProduct({ name: "Tito's", category: 'liquor', unitLabel: 'bottle', unitsPerCase: 12, servingsPerUnit: 17, costCentsPerUnit: 2470, parServings: 204, vendorId: vid });
+ledger.upsertSku({ productId: jam, vendorName: 'LBD', sku: '40122', description: 'JOHN JAMESON', size: '.750l', unitsPerCase: 12, unitCostCents: 3270, preferred: true, timesOrdered: 75 });
+ledger.upsertSku({ productId: jam, vendorName: 'LBD', sku: '40121', description: 'JAMESON IRISH', size: '1.75l', unitsPerCase: 6, unitCostCents: 6870, preferred: false, timesOrdered: 1 });
+const id = orders.createOrder({ vendorId: vid, user: 'Mgr', lines: [{ productId: jam, units: 12 }, { productId: tit, units: 12 }] });
+const o = orders.getOrder(id);
+ok(o.lines.find((l) => l.product_id === jam).sku === '40122', 'an order line carries the preferred SKU');
+ok(o.lines.find((l) => l.product_id === tit).sku === null, 'a product with no SKU just has none');
+const text = orders.orderText(o);
+ok(text.includes('Jameson (item 40122)') && !text.includes('40121') && text.includes("Tito's") && !text.includes("Tito's (item"), 'the order text prints the SKU only where there is one');
+ledger.upsertSku({ productId: jam, vendorName: 'LBD', sku: '40122', description: 'JOHN JAMESON', size: '.750l', unitsPerCase: 12, unitCostCents: 3370, preferred: true, timesOrdered: 76 });
+ok(ledger.skusFor(jam).length === 2 && ledger.skuByCode('LBD', '40122').unit_cost_cents === 3370, 're-saving a SKU updates it instead of duplicating');
+ok(ledger.findByAlias('LBD', '40122').id === jam && ledger.skuByCode('Other vendor', '40122') === null, 'SKUs belong to their vendor');
+console.log(fails ? 'FAILURES: ' + fails : 'all sku checks passed'); process.exit(fails ? 1 : 0);

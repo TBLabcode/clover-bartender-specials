@@ -240,6 +240,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
     if (!o) return null;
     const lines = db.prepare(`SELECT l.*, p.name, p.unit_label, p.units_per_case, p.category FROM order_lines l
       JOIN products p ON p.id = l.product_id WHERE l.order_id = ? ORDER BY p.category, lower(p.name)`).all(id);
+    for (const l of lines) { const k = db.prepare('SELECT sku, description FROM product_skus WHERE product_id = ? AND vendor_id = ? ORDER BY preferred DESC, times_ordered DESC, sku LIMIT 1').get(l.product_id, o.vendor_id); l.sku = k ? k.sku : null; l.sku_description = k ? k.description : null; }
     const totalCents = lines.reduce((s, l) => s + (l.unit_cost_cents != null ? Math.round(l.units * l.unit_cost_cents) : 0), 0);
     let flagList = []; try { flagList = o.flags ? JSON.parse(o.flags) : []; } catch (e) { flagList = []; }
     return { ...o, lines, totalCents, unknownCost: lines.filter((l) => l.unit_cost_cents == null).length, flagList };
@@ -382,7 +383,7 @@ function makeOrders(ledger, { mailer = null, venueName = '', ownerCount = () => 
       }
       return `${l.units} ${l.unit_label}${l.units === 1 ? '' : 's'}`;
     };
-    return [`Order for ${order.vendor_name}`, '', ...order.lines.map((l) => `${qty(l)} - ${l.name}`)].join('\n');
+    return [`Order for ${order.vendor_name}`, '', ...order.lines.map((l) => `${qty(l)} - ${l.name}${l.sku ? ` (item ${l.sku})` : ''}`)].join('\n');
   }
 
   // ---------- vendor confirmations and delivery checks ----------
