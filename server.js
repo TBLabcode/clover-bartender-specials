@@ -603,6 +603,7 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         <a href="/calendar" class="menu-link">Calendar</a>
         <a href="/shifts" class="menu-link">Get Shift Covered</a>
         ${POS_ENABLED && perms.inventory ? '<a href="/inventory/new" class="menu-link">Upload Inventory</a>' : ''}
+        ${LEDGER_ENABLED ? '<a href="/drinks/new" class="menu-link">Add a Drink Recipe</a>' : ''}
         ${LEDGER_ENABLED && perms.inventory ? '<a href="/stock" class="menu-link">Stock &amp; Inventory</a>' : ''}
         ${LEDGER_ENABLED && perms.audit ? '<a href="/stock/count" class="menu-link">Count / Audit</a>' : ''}
         ${perms.bartenders ? '<a href="/admin/bartenders" class="menu-link">Add/Delete Bartenders</a>' : ''}
@@ -785,6 +786,20 @@ async function notifyStockOwners(text) {
   const targets = stockOwnersToText();
   return Promise.allSettled(targets.map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
 }
+let stockRecipes = null;
+// "YES R5" saves a drink recipe a bartender proposed; "NO R5" declines it.
+async function handleRecipeReply(owner, decision, code) {
+  if (!stockRecipes || !code) return null;
+  const m = code.match(/^r(\d+)$/i);
+  if (!m) return null;
+  const id = Number(m[1]);
+  if (!stockRecipes.get(id)) return 'No matching recipe request. Check the code in the text, e.g. YES R5.';
+  const result = decision === 'YES' ? stockRecipes.approve(id, owner.name) : stockRecipes.deny(id, owner.name);
+  const text = stockRecipes.outcomeText(result, decision, owner.name);
+  if (result.ok) await Promise.allSettled(stockOwnersToText(owner.id).map((o) => sms.sendShiftText(`+1${o.phone}`, text)));
+  return text;
+}
+
 let stockIdle = null;
 function handleIdleReply(owner, decision, code) {
   if (!stockIdle || !code) return null;
@@ -2784,6 +2799,11 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       return res.send(sms.shiftReplyTwiml(before.status === 'pending' ? text : `Boost applied to draft O${id}: now ${o.lines.length} items, about $${(o.totalCents / 100).toFixed(2)}.`));
     } catch (err) { return res.send(sms.shiftReplyTwiml(err.message)); }
   }
+  // Owners decide on a drink recipe a bartender proposed ("YES R5" / "NO R5").
+  if (owner && decision) {
+    const recipeReply = await handleRecipeReply(owner, decision, code);
+    if (recipeReply) return res.send(sms.shiftReplyTwiml(recipeReply));
+  }
   // Owners decide whether to email a rep about a confirmation problem ("YES F3" / "NO F3").
   if (owner && decision) {
     const followReply = await handleFollowupReply(owner, decision, code);
@@ -2931,7 +2951,10 @@ if (LEDGER_ENABLED) {
     notifyOwners: notifyStockOwners, venueName: VENUE_NAME,
     baseUrl: process.env.PUBLIC_BASE_URL || '', dataDir: require('path').dirname(process.env.INVENTORY_DB_PATH || require('path').join(__dirname, 'data', 'inventory.sqlite')),
   });
+  stockRecipes = require('./src/recipes').makeRecipes(stockLedger, { venueName: VENUE_NAME });
+  require('./src/recipes').mountBartender(app, { ledger: stockLedger, recipes: stockRecipes, requireBartenderAuth, requireCurrentConsent, notifyOwners: notifyStockOwners, venueName: VENUE_NAME });
   require('./src/stock-routes').mount(app, {
+    recipes: stockRecipes,
     ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders, inbox: stockInbox,
     notifyOwners: notifyStockOwners, notifyAllOwners: (text) => sms.notifyOwnersShift(text),
     listOwners: () => db.getOwners().map((o) => ({ id: o.id, name: o.name })),

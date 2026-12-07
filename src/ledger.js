@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS pos_item_components (
   UNIQUE(pos_item_id, product_id)
 );
 
+-- Drink recipes a bartender proposed, waiting for an owner's yes.
+CREATE TABLE IF NOT EXISTS recipe_requests (
+  id INTEGER PRIMARY KEY,
+  item_name TEXT NOT NULL,                      -- the menu item, as it rings in Toast
+  parts TEXT NOT NULL,                          -- JSON [{ productId, servings }]
+  requested_by TEXT NOT NULL,
+  requested_at INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',       -- pending | approved | denied
+  resolved_by TEXT,
+  resolved_at INTEGER
+);
+
 -- invoice code / printed name -> product, so a vendor's abbreviations are learned once
 CREATE TABLE IF NOT EXISTS product_aliases (
   id INTEGER PRIMARY KEY,
@@ -744,7 +756,7 @@ function makeLedger(db) {
     if (db.prepare("SELECT 1 FROM counts WHERE status = 'finalized'").get()) throw new Error('A count has already been finalized, so the data can no longer be wiped. Archive items instead.');
     db.transaction(() => {
       for (const t of ['order_issues', 'order_confirmation_lines', 'order_confirmations', 'order_lines', 'orders', 'idle_requests', 'sales_import_lines', 'sales_imports',
-        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'pos_item_components', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
+        'pos_ignored', 'count_lines', 'counts', 'movements', 'product_aliases', 'invoices', 'recipe_requests', 'pos_item_components', 'pos_items', 'products']) db.prepare(`DELETE FROM ${t}`).run();
     })();
   }
 

@@ -113,7 +113,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 // ---------- mount ----------
 
 function mount(app, deps) {
-  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null, listOwners = () => [] } = deps;
+  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null, listOwners = () => [], recipes = null } = deps;
   const orders = deps.orders || makeOrders(ledger, { venueName });
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
@@ -140,7 +140,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/recipes', 'Recipes', 'recipes')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/recipes', `Recipes${recipes && recipes.pendingCount() ? ` (${recipes.pendingCount()})` : ''}`, 'recipes')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -978,37 +978,47 @@ ${actorNavHtml(req.actor)}
 
   // ----- Recipes: menu items made of several products (bombs, cocktails) -----
   const LIKELY_RECIPE = /bomb|shot\b|spritz|mimosa|bloody|russian|long island|green tea|baby guinness|nip\b|upside|gatorade|margarita|mule|punch|cocktail|sour\b|old fashioned|mojito|martini|daiquiri|cosmo/i;
-  const OZ_PER_SERVING = { liquor: 1.5, draft: 19.2 };
-  // "1 oz" of a liquor is 1/1.5 of a serving; a draft pour is a fraction of a 19.2 oz pint. Others are counted in servings.
-  function toServings(product, amount, unit) {
-    const n = Number(amount);
-    if (!(n > 0)) throw new Error('Every ingredient needs an amount greater than zero.');
-    if (unit !== 'oz') return n;
-    const per = OZ_PER_SERVING[product.category];
-    if (!per) throw new Error(`${product.name} is counted in servings (or bottles), not ounces. Switch the unit to "servings".`);
-    return n / per;
-  }
+  const { toServings, OZ_PER_SERVING } = require('./recipes');
   const ozText = (part) => { const per = OZ_PER_SERVING[part.category]; return per ? `${r1(part.servings * per)} oz ${esc(part.product_name)}` : `${r1(part.servings)} ${esc(part.product_name)}`; };
 
   app.get('/stock/recipes', inv, (req, res) => {
-    const recipes = ledger.listRecipes();
-    const has = new Set(recipes.map((r) => r.toast_item_name.toLowerCase()));
+    const recipeList = ledger.listRecipes();
+    const waiting = recipes ? recipes.pending() : [];
+    const has = new Set(recipeList.map((r) => r.toast_item_name.toLowerCase()));
     const likely = ledger.listPosItems().filter((m) => LIKELY_RECIPE.test(m.toast_item_name) && !has.has(m.toast_item_name.toLowerCase()));
     const all = ledger.listPosItems().filter((m) => !has.has(m.toast_item_name.toLowerCase()));
-    const rows = recipes.map((r) => `<tr><td><a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a></td>
+    const rows = recipeList.map((r) => `<tr><td><a href="/stock/recipes/edit?item=${encodeURIComponent(r.toast_item_name)}">${esc(r.toast_item_name)}</a></td>
       <td class="muted">${r.parts.map(ozText).join(' + ')}</td></tr>`).join('');
     page(req, res, 'Recipes', `
       ${banner(req)}
       <p class="subtitle">Some menu items use more than one product: a bomb is a shot of one thing plus a splash of another. Give each one a recipe and every sale depletes each ingredient. Anything without a recipe depletes only the single product it is linked to. Mixers you do not track (Red Bull, soda, juice) can simply be left out.</p>
+      ${waiting.length ? `<h3>Waiting for approval (${waiting.length})</h3>
+        <table class="stock">${waiting.map((w) => { const cur = recipes.currentText(w.item_name); return `<tr><td><strong>${esc(w.item_name)}</strong> = ${esc(w.text)}
+          <div class="muted" style="font-size:12px">asked by ${esc(w.requested_by)} · ${esc(w.code)}${cur ? ` · now: ${esc(cur)}` : ''}</div></td>
+          <td class="num" style="white-space:nowrap">${req.actor.isOwner ? `<form method="POST" action="/stock/recipes/requests/${w.id}/approve" style="display:inline"><button type="submit">Approve</button></form>
+            <form method="POST" action="/stock/recipes/requests/${w.id}/deny" style="display:inline"><button type="submit" class="secondary-btn">Decline</button></form>` : '<span class="muted">an owner decides</span>'}</td></tr>`; }).join('')}</table>` : ''}
       ${likely.length ? `<h3>Probably need a recipe (${likely.length})</h3>
         <p class="subtitle">Picked by name. Until each has a recipe, it depletes whatever single product it was linked to, which is probably wrong.</p>
         <table class="stock">${likely.map((m) => `<tr><td>${esc(m.toast_item_name)}</td><td class="num"><a href="/stock/recipes/edit?item=${encodeURIComponent(m.toast_item_name)}">Add recipe</a></td></tr>`).join('')}</table>` : ''}
-      <h3>Recipes (${recipes.length})</h3>
+      <h3>Recipes (${recipeList.length})</h3>
       ${rows ? `<table class="stock">${rows}</table>` : '<p class="subtitle">None yet.</p>'}
       <h3>Add a recipe for another item</h3>
       <form method="GET" action="/stock/recipes/edit" class="row-form"><input name="item" list="posnames" placeholder="Menu item name" required style="min-width:220px" />
         <datalist id="posnames">${all.map((m) => `<option value="${esc(m.toast_item_name)}"></option>`).join('')}</datalist><button type="submit">Start</button></form>`, { current: 'recipes' });
   });
+
+  const settleRecipe = (decision) => async (req, res) => {
+    if (!req.actor.isOwner) return bounce(res, '/stock/recipes', 'error', 'Only an owner can approve a drink recipe.');
+    const id = Number(req.params.id);
+    const result = decision === 'YES' ? recipes.approve(id, req.actor.name) : recipes.deny(id, req.actor.name);
+    const text = recipes.outcomeText(result, decision, req.actor.name);
+    if (result.ok && notifyOwners) await Promise.resolve(notifyOwners(text)).catch(() => {});
+    bounce(res, '/stock/recipes', result.ok ? 'ok' : 'error', text);
+  };
+  if (recipes) {
+    app.post('/stock/recipes/requests/:id/approve', inv, settleRecipe('YES'));
+    app.post('/stock/recipes/requests/:id/deny', inv, settleRecipe('NO'));
+  }
 
   app.get('/stock/recipes/edit', inv, (req, res) => {
     const name = String(req.query.item || '').trim();

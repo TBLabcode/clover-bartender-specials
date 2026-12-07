@@ -1,0 +1,181 @@
+// Drink recipes proposed by bartenders. A bartender enters the drink and what goes in it; the owners
+// get a text ("YES R5" / "NO R5") and, once approved, the recipe is saved so every sale of that drink
+// depletes each ingredient. Nothing changes stock until an owner says yes.
+
+const OZ_PER_SERVING = { liquor: 1.5, draft: 19.2 };
+const MAX_PENDING_PER_PERSON = 5;
+const MAX_INGREDIENTS = 8;
+
+// Amount in ounces or servings -> servings of that product. Liquor and draft can be given in ounces
+// (a standard pour is 1.5 oz; a draft pint is 19.2 oz); everything else is counted in servings.
+function toServings(product, amount, unit) {
+  const n = Number(amount);
+  if (!(n > 0)) throw new Error('Every ingredient needs an amount greater than zero.');
+  if (n > 50) throw new Error('That amount looks too large. Check the number.');
+  if (unit !== 'oz') return n;
+  const per = OZ_PER_SERVING[product.category];
+  if (!per) throw new Error(`${product.name} is counted in servings (or bottles), not ounces. Switch the unit to "servings".`);
+  return n / per;
+}
+const round4 = (n) => Math.round(n * 10000) / 10000;
+const r1 = (n) => Math.round(n * 10) / 10;
+
+function makeRecipes(ledger, { venueName = '' } = {}) {
+  const db = ledger.db;
+  const now = () => Date.now();
+  const codeOf = (id) => `R${id}`;
+
+  // "0.5 oz Jameson + 1 Coors Light", for texts and pages.
+  function partsText(parts) {
+    return parts.map((p) => {
+      const per = OZ_PER_SERVING[p.category];
+      return per ? `${r1(p.servings * per)} oz ${p.name}` : `${r1(p.servings)} ${p.name}`;
+    }).join(' + ');
+  }
+  function hydrate(row) {
+    if (!row) return null;
+    let raw = []; try { raw = JSON.parse(row.parts); } catch (e) { raw = []; }
+    const parts = raw.map((p) => {
+      const prod = ledger.getProduct(p.productId);
+      return { productId: p.productId, servings: p.servings, name: prod ? prod.name : '(removed product)', category: prod ? prod.category : 'other', missing: !prod };
+    });
+    return { ...row, parts, text: partsText(parts), code: codeOf(row.id) };
+  }
+  const get = (id) => hydrate(db.prepare('SELECT * FROM recipe_requests WHERE id = ?').get(id));
+  const pending = () => db.prepare("SELECT id FROM recipe_requests WHERE status = 'pending' ORDER BY id").all().map((r) => get(r.id));
+  const pendingCount = () => db.prepare("SELECT COUNT(*) AS n FROM recipe_requests WHERE status = 'pending'").get().n;
+  const recentFor = (user, limit = 8) => db.prepare('SELECT id FROM recipe_requests WHERE requested_by = ? ORDER BY id DESC LIMIT ?').all(user, limit).map((r) => get(r.id));
+
+  // What the item does today, so owners can see what a request would replace.
+  function currentText(itemName) {
+    const item = ledger.listPosItems().find((m) => m.toast_item_name.toLowerCase() === String(itemName).toLowerCase());
+    if (!item) return null;
+    const parts = ledger.recipeParts(item.id);
+    if (parts.length) return partsText(parts.map((c) => ({ name: c.product_name, category: c.category, servings: c.servings })));
+    const prod = ledger.getProduct(item.product_id);
+    return prod ? `${r1(item.servings_per_sale)} serving${item.servings_per_sale === 1 ? '' : 's'} of ${prod.name}` : null;
+  }
+
+  // parts: [{ productId, amount, unit }]
+  function submit({ itemName, parts, user }) {
+    const name = String(itemName || '').trim().replace(/\s+/g, ' ');
+    if (!name) throw new Error('Enter the name of the drink, exactly as it rings in Toast.');
+    if (name.length > 60) throw new Error('That drink name is too long.');
+    const merged = new Map();
+    for (const p of parts || []) {
+      if (!p.productId) continue;
+      const prod = ledger.getProduct(Number(p.productId));
+      if (!prod || prod.archived_at) throw new Error('One of the ingredients is not in the stock list.');
+      merged.set(prod.id, (merged.get(prod.id) || 0) + toServings(prod, p.amount, p.unit));
+    }
+    if (!merged.size) throw new Error('Add at least one ingredient.');
+    if (merged.size > MAX_INGREDIENTS) throw new Error(`A recipe can have at most ${MAX_INGREDIENTS} ingredients.`);
+    const mine = db.prepare("SELECT COUNT(*) AS n FROM recipe_requests WHERE status = 'pending' AND requested_by = ?").get(user).n;
+    if (mine >= MAX_PENDING_PER_PERSON) throw new Error('You already have several drinks waiting for approval. Ask an owner to look at them first.');
+    const dup = db.prepare("SELECT id FROM recipe_requests WHERE status = 'pending' AND lower(item_name) = lower(?)").get(name);
+    if (dup) throw new Error(`A recipe for ${name} is already waiting for approval.`);
+    const json = JSON.stringify([...merged].map(([productId, servings]) => ({ productId, servings: round4(servings) })));
+    const id = db.prepare('INSERT INTO recipe_requests (item_name, parts, requested_by, requested_at, status) VALUES (?,?,?,?,?)').run(name, json, user, now(), 'pending').lastInsertRowid;
+    return get(id);
+  }
+
+  // Text for the owners.
+  function requestText(r, link = '') {
+    const cur = currentText(r.item_name);
+    return `${venueName ? `${venueName}: ` : ''}${r.requested_by} wants to ${cur ? 'change' : 'add'} a drink recipe: ${r.item_name} = ${r.text}.` +
+      `${cur ? `\nNow: ${cur}.` : ''}\n${link ? `Review: ${link}\n` : ''}Reply YES ${r.code} to save it or NO ${r.code} to decline.`;
+  }
+
+  // Owner said yes: save the recipe. Exactly one caller wins the pending -> approved step.
+  function approve(id, user) {
+    const r = get(id);
+    if (!r) return { ok: false, error: 'Recipe request not found.' };
+    if (r.parts.some((p) => p.missing)) return { ok: false, error: `${r.item_name}: one of the ingredients was removed from the stock list. Decline it and ask for a new request.`, request: r };
+    const claim = db.prepare("UPDATE recipe_requests SET status = 'approved', resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'").run(user, now(), id);
+    if (!claim.changes) return { ok: false, already: r.status, by: r.resolved_by, request: r };
+    try {
+      const out = ledger.setRecipe(r.item_name, r.parts.map((p) => ({ productId: p.productId, servings: p.servings })), { retirePlaceholder: true });
+      return { ok: true, request: get(id), retired: out.retiredProduct };
+    } catch (err) {
+      db.prepare("UPDATE recipe_requests SET status = 'pending', resolved_by = NULL, resolved_at = NULL WHERE id = ?").run(id);
+      return { ok: false, error: err.message, request: r };
+    }
+  }
+  function deny(id, user) {
+    const r = get(id);
+    if (!r) return { ok: false, error: 'Recipe request not found.' };
+    const claim = db.prepare("UPDATE recipe_requests SET status = 'denied', resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'").run(user, now(), id);
+    if (!claim.changes) return { ok: false, already: r.status, by: r.resolved_by, request: r };
+    return { ok: true, request: get(id) };
+  }
+  function outcomeText(result, decision, who) {
+    if (result.already) return `Recipe request ${codeOf(result.request.id)} was already ${result.already}${result.by ? ` by ${result.by}` : ''}.`;
+    if (!result.ok) return result.error;
+    const r = result.request;
+    return decision === 'NO' ? `${r.requested_by}'s recipe for ${r.item_name} was declined by ${who}.`
+      : `${r.item_name} recipe saved (${r.text}), approved by ${who}.${result.retired ? ` The placeholder product "${result.retired}" was retired.` : ''}`;
+  }
+
+  return { submit, get, pending, pendingCount, recentFor, requestText, approve, deny, outcomeText, codeOf, currentText, partsText, toServings, MAX_INGREDIENTS };
+}
+
+// ---- the bartender's "add a drink" page ----
+const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+function mountBartender(app, { ledger, recipes, requireBartenderAuth, requireCurrentConsent, notifyOwners, venueName = '' }) {
+  const LABELS = { liquor: 'Liquor', draft: 'Draft beer', beer: 'Beer', cider: 'Cider', wine: 'Wine', other: 'Other' };
+  const STATUS = { pending: 'waiting for an owner', approved: 'approved', denied: 'declined', cancelled: 'cancelled' };
+
+  function pageHtml(req, { error = '', ok = '', form = {} } = {}) {
+    const products = ledger.listProducts();
+    const known = ledger.listPosItems().map((m) => m.toast_item_name);
+    const withRecipe = new Set(ledger.listRecipes().map((r) => r.toast_item_name.toLowerCase()));
+    const opts = (sel) => '<option value="">—</option>' + Object.keys(LABELS).map((c) => {
+      const list = products.filter((p) => p.category === c); if (!list.length) return '';
+      return `<optgroup label="${LABELS[c]}">${list.map((p) => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`;
+    }).join('');
+    const rows = Array.from({ length: 6 }, (_, i) => {
+      const f = (form.rows || [])[i] || {};
+      return `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"><select name="productId" style="flex:2;min-width:150px">${opts(f.productId)}</select>
+        <input name="amount" type="number" step="0.01" min="0" placeholder="amount" value="${esc(f.amount || '')}" style="flex:1;min-width:70px" />
+        <select name="unit" style="flex:1;min-width:80px"><option value="oz" ${f.unit !== 'servings' ? 'selected' : ''}>oz</option><option value="servings" ${f.unit === 'servings' ? 'selected' : ''}>servings</option></select></div>`;
+    }).join('');
+    const mine = recipes.recentFor(req.bartender.name);
+    return `<!DOCTYPE html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>Add a drink</title><link rel="stylesheet" href="/style.css" /></head><body><div class="card">
+      <h1>Add a drink recipe</h1>
+      <p class="subtitle">Signed in as ${esc(req.bartender.name)} · <a href="/menu">Menu</a></p>
+      ${error ? `<div class="error-banner">${esc(error)}</div>` : ''}${ok ? `<p style="color:#4cd37b">${esc(ok)}</p>` : ''}
+      <p class="subtitle">Tell us what goes in a drink so stock counts stay right. An owner has to approve it before it counts. Liquor and draft can be entered in ounces (a standard pour is 1.5 oz); anything else in servings (one beer = 1). Leave out mixers we do not track.</p>
+      <form method="POST" action="/drinks/new">
+        <label for="itemName">Drink name, exactly as it rings in Toast</label>
+        <input id="itemName" name="itemName" list="toastnames" maxlength="60" required value="${esc(form.itemName || '')}" />
+        <datalist id="toastnames">${known.filter((n) => !withRecipe.has(n.toLowerCase())).map((n) => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        <label>What goes in it</label>
+        ${rows}
+        <button type="submit">Send to the owners</button>
+      </form>
+      ${mine.length ? `<h3>Your recent requests</h3>${mine.map((r) => `<p class="subtitle"><strong>${esc(r.item_name)}</strong>: ${esc(r.text)} <em>(${STATUS[r.status] || r.status})</em></p>`).join('')}` : ''}
+      </div></body></html>`;
+  }
+
+  app.get('/drinks/new', requireBartenderAuth, requireCurrentConsent, (req, res) => {
+    res.send(pageHtml(req, { ok: req.query.ok || '', error: req.query.error || '' }));
+  });
+
+  app.post('/drinks/new', requireBartenderAuth, requireCurrentConsent, async (req, res) => {
+    const arr = (k) => [].concat(req.body[k] || []);
+    const ids = arr('productId'); const amts = arr('amount'); const units = arr('unit');
+    const rows = ids.map((productId, i) => ({ productId, amount: amts[i], unit: units[i] }));
+    try {
+      const r = recipes.submit({ itemName: req.body.itemName, parts: rows.filter((x) => x.productId), user: req.bartender.name });
+      const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0];
+      if (notifyOwners) await Promise.resolve(notifyOwners(recipes.requestText(r, `${proto}://${req.get('host')}/stock/recipes`))).catch((e) => console.error('[recipes] notify failed:', e.message));
+      res.redirect(`/drinks/new?ok=${encodeURIComponent(`Sent. ${r.item_name} will count once an owner approves it.`)}`);
+    } catch (err) {
+      res.status(400).send(pageHtml(req, { error: err.message, form: { itemName: req.body.itemName, rows } }));
+    }
+  });
+}
+
+module.exports = { makeRecipes, mountBartender, toServings, OZ_PER_SERVING };
