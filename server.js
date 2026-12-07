@@ -2360,6 +2360,94 @@ function parseDateKey(key) {
   return new Date(y, m - 1, d);
 }
 
+// Who is on each shift of one date: the recurring roster with any approved one-off swap on top.
+// Returns { shiftType: { id, name, regular, covered } | null } for the shifts that run that day.
+function resolveDaySlots(date, roster, overrides, nameById) {
+  const day = db.DAYS[(date.getDay() + 6) % 7];
+  const dateOverrides = overrides[dateKeyOf(date)] || {};
+  const slots = {};
+  for (const shiftType of shiftTypesFor(day)) {
+    const regularId = regularBartenderId(roster, day, shiftType, date);
+    const overrideId = dateOverrides[shiftType];
+    if (shiftType === 'lateNight' && !shiftDayLimits.lateNight && !regularId && !overrideId) continue;
+    const workingId = overrideId || regularId;
+    const regular = regularId ? (nameById.get(regularId) || 'Unknown') : null;
+    slots[shiftType] = workingId
+      ? { id: workingId, name: nameById.get(workingId) || 'Unknown', regular, covered: !!overrideId && overrideId !== regularId }
+      : null;
+  }
+  return slots;
+}
+
+// --- Shift history: a record of who worked each date, kept as it happens, so an owner can look
+// back when something goes wrong (the recurring roster changes, so the past can't be rebuilt later).
+// Today is re-saved every hour (so a swap approved during the day is picked up) and yesterday gets
+// one last save just after midnight; older days are never touched again. Days before this feature
+// existed are rebuilt once from the schedule as it stands and marked as such.
+const HISTORY_START = /^\d{4}-\d{2}-\d{2}$/.test(process.env.HISTORY_START || '') ? process.env.HISTORY_START : '2026-12-03';
+function snapshotShiftDay(date, opts = {}) {
+  const nameById = new Map(db.getBartenders().map((b) => [b.id, b.name]));
+  const slots = resolveDaySlots(date, loadRoster(), db.getScheduleOverrides(), nameById);
+  return db.saveShiftDay(dateKeyOf(date), slots, opts);
+}
+function backfillShiftHistory() {
+  const today = new Date();
+  const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  let added = 0;
+  const start = parseDateKey(HISTORY_START);
+  for (let d = start, n = 0; d < todayMidnight && n < 800; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1), n++) {
+    if (snapshotShiftDay(d, { reconstructed: true, onlyIfMissing: true })) added++;
+  }
+  return added;
+}
+function recordShiftHistory({ alsoYesterday = false } = {}) {
+  const now = new Date();
+  backfillShiftHistory();
+  if (alsoYesterday) snapshotShiftDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  snapshotShiftDay(new Date(now.getFullYear(), now.getMonth(), now.getDate()));
+}
+function startShiftHistory() {
+  const cron = require('node-cron');
+  const tz = process.env.APP_TIMEZONE || 'America/New_York';
+  try { recordShiftHistory(); } catch (err) { console.error('[shift history] startup save failed:', err.message); }
+  cron.schedule('5 * * * *', () => { try { recordShiftHistory(); } catch (err) { console.error('[shift history]', err.message); } }, { timezone: tz });
+  cron.schedule('2 0 * * *', () => { try { recordShiftHistory({ alsoYesterday: true }); } catch (err) { console.error('[shift history]', err.message); } }, { timezone: tz });
+  console.log(`Shift history is recorded hourly (history starts ${HISTORY_START}).`);
+}
+
+function calendarTabsHtml(current) {
+  const tab = (key, href, label) => `<a href="${href}" class="menu-link${current === key ? ' current' : ''}" style="display:inline-block;margin-right:8px">${label}</a>`;
+  return `<p>${tab('upcoming', '/admin/calendar', 'Upcoming')}${tab('past', '/admin/calendar/past', 'Previous shifts')}</p>`;
+}
+
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// Past shifts, newest first, for a date range (default: the last 30 days).
+function pastShiftsHtml(fromKey, toKey) {
+  const history = db.getShiftHistory();
+  const from = parseDateKey(fromKey);
+  const to = parseDateKey(toKey);
+  const days = [];
+  for (let d = to, n = 0; d >= from && n < 400; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1), n++) days.push(d);
+  const recorded = Object.keys(history).sort();
+  const note = recorded.length
+    ? `<p class="subtitle">Records start ${formatDateLong(parseDateKey(recorded[0]))}${history[recorded[0]].reconstructed ? ' (earliest days were filled in from the schedule as it stands today)' : ''}.</p>`
+    : '';
+  const body = days.map((date) => {
+    const rec = history[dateKeyOf(date)];
+    if (!rec) return `<div class="schedule-day"><h2>${esc(formatDateLong(date))}</h2><p class="subtitle">No record for this day.</p></div>`;
+    const rows = Object.entries(rec.slots).map(([shiftType, slot]) => {
+      const label = esc(SHIFT_LABELS[shiftType] || shiftType);
+      if (!slot) return `<p class="subtitle">${label}: — nobody assigned —</p>`;
+      const who = slot.covered ? `<strong>${esc(slot.name)}</strong> (covering for ${esc(slot.regular || 'the regular')})` : esc(slot.name);
+      return `<p class="subtitle">${label}: ${who}</p>`;
+    }).join('');
+    const tag = rec.reconstructed ? ' <span class="subtitle">(from the schedule)</span>' : '';
+    return `<div class="schedule-day"><h2>${esc(formatDateLong(date))}${tag}</h2>${rows || '<p class="subtitle">No shifts.</p>'}</div>`;
+  }).join('');
+  return note + (body || '<p class="subtitle">Nothing in that range.</p>');
+}
+
 // Full weekly roster, read-only — who's working each day/shift, for the
 // "Calendar" view both bartenders and owners can see (as opposed to
 // /admin/schedule's editable dropdowns, or /shifts' bartender-only view).
@@ -2462,8 +2550,45 @@ app.get('/admin/calendar', requireOwnerAuth, (req, res) => {
         <h1>Calendar</h1>
         <p class="subtitle">${ownerSubtitleHtml(req.owner.name, 'calendar')}</p>
         ${ownerNavHtml()}
+        ${calendarTabsHtml('upcoming')}
         ${calendarWeeksToggleHtml(weeks, '/admin/calendar')}
         ${calendarBodyHtml(weeks)}
+      </div>
+    </body>
+    </html>
+  `);
+});
+
+// --- GET /admin/calendar/past — owner-facing record of who actually worked past shifts ---
+app.get('/admin/calendar/past', requireOwnerAuth, (req, res) => {
+  const now = new Date();
+  const todayKey = dateKeyOf(now);
+  const isKey = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+  let to = isKey(req.query.to) ? req.query.to : dateKeyOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  if (to > todayKey) to = todayKey;
+  let from = isKey(req.query.from) ? req.query.from : dateKeyOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30));
+  if (from > to) from = to;
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>Previous shifts</title>
+      <link rel="stylesheet" href="/style.css" />
+    </head>
+    <body>
+      <div class="card">
+        <h1>Previous shifts</h1>
+        <p class="subtitle">${ownerSubtitleHtml(req.owner.name, 'calendar')}</p>
+        ${ownerNavHtml()}
+        ${calendarTabsHtml('past')}
+        <form method="GET" action="/admin/calendar/past" class="row-form">
+          <label>From <input type="date" name="from" value="${esc(from)}" max="${esc(todayKey)}" /></label>
+          <label>To <input type="date" name="to" value="${esc(to)}" max="${esc(todayKey)}" /></label>
+          <button type="submit">Show</button>
+        </form>
+        ${pastShiftsHtml(from, to)}
       </div>
     </body>
     </html>
@@ -3018,4 +3143,5 @@ app.listen(PORT, () => {
   startCoverageEscalation();
   startIdleChecks();
   startOrderMailbox();
+  startShiftHistory();
 });

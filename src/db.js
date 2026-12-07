@@ -48,6 +48,7 @@ function readDb() {
       scheduleAlt: {},
       nextCoverageRequestNumber: 0,
       drinksPerUnitOverrides: {},
+      shiftHistory: {},
     };
   }
   const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -62,6 +63,7 @@ function readDb() {
   if (!data.scheduleAlt) data.scheduleAlt = {};
   if (!data.nextCoverageRequestNumber) data.nextCoverageRequestNumber = 0;
   if (!data.drinksPerUnitOverrides) data.drinksPerUnitOverrides = {};
+  if (!data.shiftHistory) data.shiftHistory = {};
   return data;
 }
 
@@ -395,6 +397,22 @@ function getScheduleOverrides() {
   return readDb().scheduleOverrides;
 }
 
+// --- Shift history: who actually worked each past date. The recurring roster changes over
+// time, so the past can't be rebuilt from it later; each day is written down as it happens.
+// Shape: { 'yyyy-mm-dd': { slots: { night: {id, name, regular, covered}|null }, reconstructed } } ---
+function getShiftHistory() {
+  return readDb().shiftHistory;
+}
+
+// onlyIfMissing: used for backfilling days that were never recorded; never overwrites.
+function saveShiftDay(dateKey, slots, { reconstructed = false, onlyIfMissing = false } = {}) {
+  const data = readDb();
+  if (onlyIfMissing && data.shiftHistory[dateKey]) return false;
+  data.shiftHistory[dateKey] = { slots, reconstructed, recordedAt: new Date().toISOString() };
+  writeDb(data);
+  return true;
+}
+
 // --- Per-item pour overrides: some bottles (a cheap sparkling wine used for
 // bottomless mimosas, say) get poured in far bigger portions than the
 // standard 1.5oz liquor pour the receipt-import screen assumes by default.
@@ -456,6 +474,8 @@ module.exports = {
   removeCoverageRequest,
   setScheduleOverride,
   getScheduleOverrides,
+  getShiftHistory,
+  saveShiftDay,
   getDrinksPerUnitOverrides,
   setDrinksPerUnitOverride,
 };
