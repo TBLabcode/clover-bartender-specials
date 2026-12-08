@@ -179,6 +179,59 @@ function giftCardLine(cards) {
   return `Gift Cards Sold: ${cards.length} (${parts.join(', ')})`;
 }
 
+// --- Day / Night split + who was bartending ---
+// Sales rung before 7:00 PM count as Day, from 7:00 PM on as Night (the bar's
+// business day starts at 9am, so Night runs through to 8:59am).
+const DAY_SHIFT_END_HOUR = 19;
+const WEEKDAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+
+function dateKey(date) {
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${m}-${d}`;
+}
+
+// Net sales (gross minus discounts, before tax) for the Day and Night halves
+// of the business day starting at startMs. An order counts toward the half its
+// ring-up time falls in.
+function splitNetSalesByShift(orders, startMs) {
+  const start = new Date(startMs);
+  const cutoff = new Date(start.getFullYear(), start.getMonth(), start.getDate(), DAY_SHIFT_END_HOUR).getTime();
+  const day = [];
+  const night = [];
+  for (const order of orders) {
+    const at = order.clientCreatedTime || order.createdTime || 0;
+    (at < cutoff ? day : night).push(order);
+  }
+  const net = (list) => {
+    const { grossSales, totalDiscounts } = summarizeOrders(list);
+    return grossSales - totalDiscounts;
+  };
+  return { dayNet: net(day), nightNet: net(night) };
+}
+
+// Who was scheduled to bartend the Day and Night shifts of the business day
+// that started at startMs: the one-off swap for that date if there is one,
+// else the weekly schedule (a person scheduled All day covers both halves).
+// The schedule belongs to the date the business day started on, so a night
+// shift that runs past midnight still counts for that date.
+function bartendersForBusinessDay(startMs, { schedule, overrides, bartenders }) {
+  const date = new Date(startMs);
+  const weekday = WEEKDAY_KEYS[date.getDay()];
+  const dateOverrides = overrides[dateKey(date)] || {};
+  const names = new Map((bartenders || []).map((b) => [b.id, b.name]));
+  const slotName = (shiftType) => {
+    const id = dateOverrides[shiftType] || (schedule[weekday] && schedule[weekday][shiftType]);
+    return id ? (names.get(id) || 'Unknown') : null;
+  };
+  const allDay = slotName('allDay');
+  return { day: slotName('day') || allDay, night: slotName('night') || allDay };
+}
+
+function bartenderLine(label, name) {
+  return `${label}: ${name || 'nobody scheduled'}`;
+}
+
 async function sendDailyReport() {
   const [startMs, endMs] = getReportRange();
   const orders = await clover.getOrdersBetween(startMs, endMs);
@@ -187,6 +240,12 @@ async function sendDailyReport() {
   const { grossSales, totalDiscounts } = summarizeOrders(orders);
 
   const netSales = grossSales - totalDiscounts;
+  const { dayNet, nightNet } = splitNetSalesByShift(orders, startMs);
+  const crew = bartendersForBusinessDay(startMs, {
+    schedule: db.getSchedule(),
+    overrides: db.getScheduleOverrides(),
+    bartenders: db.getBartenders(),
+  });
   const giftLine = giftCardLine(giftCardSales(orders));
   const dateLabel = reportRangeLabel(startMs, endMs);
 
@@ -216,6 +275,10 @@ async function sendDailyReport() {
   await sms.notifyApprovers(
     `Sales report for ${dateLabel}:\n` +
     `Net sales: ${formatMoney(netSales)}\n` +
+    `Day net sales: ${formatMoney(dayNet)}\n` +
+    `Night net sales: ${formatMoney(nightNet)}\n` +
+    `${bartenderLine('Day bartender', crew.day)}\n` +
+    `${bartenderLine('Night bartender', crew.night)}\n` +
     `${cardTipsLine}\n` +
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
@@ -249,4 +312,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine, splitNetSalesByShift, bartendersForBusinessDay };
