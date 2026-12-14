@@ -5,8 +5,9 @@
 // 12-48 megapixel photos that blow past the size cap. So every receipt photo
 // is decoded, rotated upright per its EXIF tag, shrunk, and re-encoded.
 
+const path = require('path');
+const { execFile } = require('child_process');
 const sharp = require('sharp');
-const decodeHeic = require('heic-decode');
 
 // The servers have 512 MB: don't let the image library hold on to old photos or
 // work on several at once.
@@ -40,7 +41,7 @@ function heicPixels(buffer) {
 const MAX_BYTES = 4 * 1024 * 1024; // comfortably under the API's 5 MB limit
 const LONG_EDGE_STEPS = [3000, 2200, 1600];
 
-async function prepareReceiptImage(inputBuffer) {
+async function convertReceipt(inputBuffer) {
   let input = inputBuffer;
   let options;
   if (isHeic(inputBuffer)) {
@@ -51,6 +52,7 @@ async function prepareReceiptImage(inputBuffer) {
         'Retake it as a JPEG (iPhone: Settings > Camera > Formats > Most Compatible) or pick a smaller copy.'
       );
     }
+    const decodeHeic = require('heic-decode'); // loaded here so only the helper pays for it
     const img = await decodeHeic({ buffer: inputBuffer });
     input = Buffer.from(img.data.buffer, img.data.byteOffset, img.data.byteLength);
     options = { raw: { width: img.width, height: img.height, channels: 4 } };
@@ -66,6 +68,25 @@ async function prepareReceiptImage(inputBuffer) {
     if (out.length <= MAX_BYTES) break;
   }
   return { buffer: out, mimeType: 'image/jpeg' };
+}
+
+// Decoding a receipt photo (above all an iPhone HEIC) takes a few hundred MB
+// that Node never gives back, which left the app one upload away from crashing.
+// So it runs in a short-lived helper process: when that exits, the memory is gone.
+function prepareReceiptImage(inputBuffer) {
+  return new Promise((resolve, reject) => {
+    const helper = execFile(
+      process.execPath,
+      [path.join(__dirname, 'receipt-image-helper.js')],
+      { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 90000 },
+      (err, stdout, stderr) => {
+        if (!err) return resolve({ buffer: stdout, mimeType: 'image/jpeg' });
+        reject(new Error(stderr.toString().trim() || 'Could not convert that photo. Try a smaller copy.'));
+      },
+    );
+    helper.stdin.on('error', () => {}); // the callback above reports the failure
+    helper.stdin.end(inputBuffer);
+  });
 }
 
 // Instagram only accepts photos between 4:5 (tall) and 1.91:1 (wide) and answers
@@ -123,6 +144,7 @@ function oneAtATime(fn) {
 module.exports = {
   prepareReceiptImage: oneAtATime(prepareReceiptImage),
   prepareInstagramImage: oneAtATime(prepareInstagramImage),
+  convertReceipt, // only for receipt-image-helper.js
   isHeic,
   IG_MIN_RATIO,
   IG_MAX_RATIO,
