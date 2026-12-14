@@ -1276,6 +1276,7 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
     // Hashtags are added automatically (see src/hashtags.js). The duplicate
     // check above used the bartender's own caption, since the tags vary.
     const result = await social.postPhotos(imageUrls, withHashtags(caption), { instagramUrls });
+    if (result.facebook.success || result.instagram.success) db.recordSocialPost(Date.now());
     removeFiles();
 
     const lines = [
@@ -3190,6 +3191,22 @@ function startOrderMailbox() {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
+  const postAlert = require('./src/post-alert');
+  // Both kinds of shift text already put SMS_BRAND_NAME in front.
+  const alertLabel = process.env.SMS_BRAND_NAME ? '' : `${VENUE_NAME || 'Duck & Dive'}: `;
+  postAlert.startPostAlert({
+    getLastPostAt: db.getLastSocialPostAt,
+    getOnShift: () => {
+      const bartenders = db.getBartenders();
+      const slots = resolveDaySlots(new Date(), loadRoster(), db.getScheduleOverrides(), new Map(bartenders.map((b) => [b.id, b.name])));
+      return postAlert.peopleFor([(slots.day || slots.allDay || {}).id], bartenders, sms.hasCurrentConsent);
+    },
+    ownerPhones: () => db.getOwners().map((o) => o.phone),
+    sendStaff: (phone, text) => sms.sendShiftText(`+1${phone}`, text),
+    notifyOwners: (text) => sms.notifyOwnersShift(text),
+    ownerLabel: alertLabel,
+    staffLabel: alertLabel,
+  });
   if (!POS_ENABLED) {
     console.log('POS_PROVIDER=none: specials, inventory and price/report jobs are disabled.');
   }
