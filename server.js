@@ -956,6 +956,7 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
     // Hashtags are added automatically (see src/hashtags.js). The duplicate
     // check above used the bartender's own caption, since the tags vary.
     const result = await social.postPhotos(imageUrls, withHashtags(caption), { instagramUrls });
+    if (result.facebook.success || result.instagram.success) db.recordSocialPost(Date.now());
     removeFiles();
 
     const lines = [
@@ -2404,6 +2405,23 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
+  const postAlert = require('./src/post-alert');
+  postAlert.startPostAlert({
+    getLastPostAt: db.getLastSocialPostAt,
+    getOnShift: () => {
+      const now = new Date();
+      const weekly = db.getSchedule()[db.DAYS[(now.getDay() + 6) % 7]] || {};
+      const swaps = db.getScheduleOverrides()[dateKeyOf(now)] || {};
+      const id = swaps.day || weekly.day || swaps.allDay || weekly.allDay;
+      return postAlert.peopleFor([id], db.getBartenders(), (b) => (b.smsConsentVersion || 0) >= SMS_CONSENT_VERSION);
+    },
+    ownerPhones: () => sms.approverNumbers,
+    sendStaff: (phone, text) => sms.sendShiftText(`+1${phone}`, text),
+    notifyOwners: (text) => sms.notifyApprovers(text),
+    ownerLabel: 'Last Resort: ',
+    // Shift texts add SMS_BRAND_NAME themselves when it is set.
+    staffLabel: process.env.SMS_BRAND_NAME ? '' : 'Last Resort: ',
+  });
   if (process.env.CLOVER_DRY_RUN === 'true') {
     console.log('CLOVER_DRY_RUN: Clover calls are mocked/logged, not sent for real.');
   }

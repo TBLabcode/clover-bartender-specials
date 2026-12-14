@@ -409,7 +409,19 @@ function removeReceiptBaseline(token) {
   }
 }
 
+// When the last social post went out through the app (for the 1:30 PM alert).
+function recordSocialPost(at) {
+  const data = readDb();
+  data.lastSocialPostAt = at;
+  writeDb(data);
+}
+function getLastSocialPostAt() {
+  return readDb().lastSocialPostAt || 0;
+}
+
 module.exports = {
+  recordSocialPost,
+  getLastSocialPostAt,
   saveReceiptBaseline,
   getReceiptBaseline,
   removeReceiptBaseline,
