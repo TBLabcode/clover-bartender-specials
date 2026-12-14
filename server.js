@@ -221,10 +221,10 @@ const upload = multer({
   },
 });
 
-// Social posts take up to SOCIAL_MAX_PHOTOS photos (Instagram's carousel limit
-// is 10). The form field is "photos"; "photo" is accepted too so a page left
+// Social posts take up to SOCIAL_MAX_PHOTOS photos. Instagram allows 10, but
+// we stop at 5 to keep the 512 MB servers comfortable. The form field is "photos"; "photo" is accepted too so a page left
 // open from before this change still posts.
-const SOCIAL_MAX_PHOTOS = 10;
+const SOCIAL_MAX_PHOTOS = 5;
 function socialUploadMiddleware(req, res, next) {
   upload.fields([{ name: 'photos', maxCount: SOCIAL_MAX_PHOTOS }, { name: 'photo', maxCount: 1 }])(req, res, (err) => {
     if (!err) return next();
@@ -835,7 +835,8 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
         </p>
         ${req.query.error ? `<div class="error-banner">${escapeHtml(req.query.error)}</div>` : ''}
         <form method="POST" action="/social/new" enctype="multipart/form-data" id="social-form">
-          <label for="photos">Photos (up to 10)</label>
+          <p class="subtitle"><strong>Please note:</strong> ${SOCIAL_MAX_PHOTOS} photos at most per post. Have more? Make a second post with a different caption.</p>
+          <label for="photos">Photos (up to ${SOCIAL_MAX_PHOTOS})</label>
           <input type="file" id="photos" name="photos" accept="image/jpeg,image/png" multiple required />
           <p class="subtitle" id="photo-count" hidden></p>
 
@@ -864,8 +865,8 @@ app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) =
           var countNote = document.getElementById('photo-count');
           picker.addEventListener('change', function () {
             var n = picker.files.length;
-            if (n > 10) {
-              countNote.textContent = 'You picked ' + n + ' photos. The limit is 10 per post.';
+            if (n > ${SOCIAL_MAX_PHOTOS}) {
+              countNote.textContent = 'You picked ' + n + ' photos. The limit is ${SOCIAL_MAX_PHOTOS} per post. Please choose again.';
               countNote.hidden = false;
               picker.value = '';
               return;

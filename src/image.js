@@ -8,6 +8,11 @@
 const sharp = require('sharp');
 const decodeHeic = require('heic-decode');
 
+// The servers have 512 MB: don't let the image library hold on to old photos or
+// work on several at once.
+sharp.cache(false);
+sharp.concurrency(1);
+
 const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
 
 // HEIC/HEIF files are an ISO-BMFF container: bytes 4-8 are "ftyp", then a
@@ -70,28 +75,55 @@ async function prepareReceiptImage(inputBuffer) {
 // copy of itself) goes to Instagram. Returns null when the photo already fits.
 const IG_MIN_RATIO = 0.8;
 const IG_MAX_RATIO = 1.91;
-const IG_MAX_BYTES = 7 * 1024 * 1024; // Instagram's limit is 8 MB
-const IG_LONG_EDGE_STEPS = [2000, 1600, 1200];
+const IG_LONG_EDGE = 1440; // Instagram shows at most 1080 x 1350
 
 async function prepareInstagramImage(inputPath) {
-  const base = await sharp(inputPath).rotate().toBuffer({ resolveWithObject: true });
-  const { width: w, height: h } = base.info;
-  const ratio = w / h;
+  // The header alone says whether padding is needed, without decoding the photo.
+  const meta = await sharp(inputPath).metadata();
+  const sideways = (meta.orientation || 1) >= 5; // phone held upright: stored on its side
+  const ratio = sideways ? meta.height / meta.width : meta.width / meta.height;
   if (ratio >= IG_MIN_RATIO - 0.005 && ratio <= IG_MAX_RATIO + 0.005) return null;
-  const tooTall = ratio < IG_MIN_RATIO;
+
+  // Shrink before doing anything else. Padding the full-size photo took 360 MB
+  // for a 12 MP phone picture and crashed the 512 MB server.
+  const photo = await sharp(inputPath)
+    .rotate()
+    .resize({ width: IG_LONG_EDGE, height: IG_LONG_EDGE, fit: 'inside', withoutEnlargement: true })
+    .flatten()
+    .jpeg({ quality: 95 })
+    .toBuffer({ resolveWithObject: true });
+  const { width: w, height: h } = photo.info;
+  const tooTall = w / h < IG_MIN_RATIO;
   const canvasW = tooTall ? Math.ceil(h * IG_MIN_RATIO) : w;
   const canvasH = tooTall ? h : Math.ceil(w / IG_MAX_RATIO);
-  const backdrop = await sharp(base.data).resize(canvasW, canvasH, { fit: 'cover' }).blur(30).modulate({ brightness: 0.7 }).toBuffer();
-  const composed = await sharp(backdrop)
-    .composite([{ input: base.data, left: Math.round((canvasW - w) / 2), top: Math.round((canvasH - h) / 2) }])
-    .jpeg({ quality: 90 })
+  // The backdrop is blurred anyway, so blur a small copy and enlarge it.
+  const small = await sharp(photo.data)
+    .resize(Math.ceil(canvasW / 8), Math.ceil(canvasH / 8), { fit: 'cover' })
+    .blur(4)
+    .modulate({ brightness: 0.7 })
     .toBuffer();
-  let out = composed;
-  for (const edge of IG_LONG_EDGE_STEPS) {
-    out = await sharp(composed).resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 88 }).toBuffer();
-    if (out.length <= IG_MAX_BYTES) break;
-  }
-  return out;
+  const backdrop = await sharp(small).resize(canvasW, canvasH, { fit: 'fill' }).toBuffer();
+  return sharp(backdrop)
+    .composite([{ input: photo.data, left: Math.round((canvasW - w) / 2), top: Math.round((canvasH - h) / 2) }])
+    .jpeg({ quality: 88 })
+    .toBuffer();
 }
 
-module.exports = { prepareReceiptImage, prepareInstagramImage, isHeic, IG_MIN_RATIO, IG_MAX_RATIO };
+// Photos are processed one at a time across everyone using the app, so two
+// people posting (or a post and an invoice upload) at once can't add up.
+let queue = Promise.resolve();
+function oneAtATime(fn) {
+  return (...args) => {
+    const run = queue.then(() => fn(...args));
+    queue = run.catch(() => {}); // a bad photo must not block the next one
+    return run;
+  };
+}
+
+module.exports = {
+  prepareReceiptImage: oneAtATime(prepareReceiptImage),
+  prepareInstagramImage: oneAtATime(prepareInstagramImage),
+  isHeic,
+  IG_MIN_RATIO,
+  IG_MAX_RATIO,
+};

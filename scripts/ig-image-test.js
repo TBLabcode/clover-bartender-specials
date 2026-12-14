@@ -14,6 +14,15 @@ const make = async (w, h) => { const f = path.join(os.tmpdir(), `ig-${w}x${h}-${
   ok(d.r >= 0.795 && d.r <= 0.805, `tall screenshot is padded to 4:5 (${d.w}x${d.h})`);
   out = await prepareInstagramImage(await make(3000, 1000)); d = await dims(out);
   ok(d.r >= 1.9 && d.r <= 1.92, `panorama is padded to 1.91:1 (${d.w}x${d.h})`);
-  ok(d.w <= 2000 && out.length < 7 * 1024 * 1024, 'padded copy is capped in size');
+  ok(d.w <= 1440 && out.length < 7 * 1024 * 1024, 'padded copy is capped in size');
+  // A phone held upright stores the picture on its side with a rotate flag.
+  const sideways = path.join(os.tmpdir(), `ig-exif-${Date.now()}.jpg`);
+  await sharp({ create: { width: 4032, height: 3024, channels: 3, background: '#c33' } }).jpeg().withMetadata({ orientation: 6 }).toFile(sideways);
+  out = await prepareInstagramImage(sideways); d = out && await dims(out);
+  ok(out && d.r >= 0.795 && d.r <= 0.805, `sideways-stored portrait is turned upright and padded (${d && d.w}x${d && d.h})`);
+  // A broken file must not stop the photos queued behind it.
+  const bad = path.join(os.tmpdir(), `ig-bad-${Date.now()}.jpg`); fs.writeFileSync(bad, 'not a photo');
+  const [first, second] = await Promise.allSettled([prepareInstagramImage(bad), prepareInstagramImage(await make(1500, 2000))]);
+  ok(first.status === 'rejected' && second.status === 'fulfilled' && second.value, 'a bad photo does not block the next one');
   console.log(fails ? `\n${fails} FAILED` : '\nall instagram image checks passed'); process.exit(fails ? 1 : 0);
 })();
