@@ -22,6 +22,7 @@ const social = require('./src/social');
 const { withHashtags } = require('./src/hashtags');
 const receipt = require('./src/receipt');
 const { findInvoiceChanges, formatInvoiceAlert } = require('./src/invoiceCheck');
+const orderCheck = require('./src/orderCheck');
 const { prepareReceiptImage, prepareInstagramImage } = require('./src/image');
 
 // Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22.
@@ -994,6 +995,40 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
   }
 });
 
+// --- POST /api/placed-orders — record an order placed on the ordering platform ---
+// Called from the owner's computer right after an order is placed on the ABC
+// portal or DSDLink, so the delivery invoice can later be checked against what
+// was ordered and at what price. Disabled unless ORDER_INGEST_TOKEN is set on
+// the server; the caller must send it as a Bearer token.
+const placedOrderLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false });
+app.post('/api/placed-orders', placedOrderLimiter, express.json({ limit: '100kb' }), (req, res) => {
+  const expected = process.env.ORDER_INGEST_TOKEN;
+  if (!expected) return res.status(404).json({ error: 'Not enabled.' });
+  const given = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  const a = Buffer.from(given), b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ error: 'Unauthorized.' });
+
+  const o = req.body || {};
+  const str = (v, max) => typeof v === 'string' && v.trim() && v.length <= max;
+  if (!str(o.platform, 20) || !str(o.vendor, 80) || !str(String(o.orderNumber || ''), 40) || !/^\d{4}-\d{2}-\d{2}$/.test(o.expectedDelivery || '')) {
+    return res.status(400).json({ error: 'platform, vendor, orderNumber and expectedDelivery (YYYY-MM-DD) are required.' });
+  }
+  if (!Array.isArray(o.lines) || o.lines.length < 1 || o.lines.length > 200) return res.status(400).json({ error: 'lines must be a list of 1-200 items.' });
+  const lines = [];
+  for (const l of o.lines) {
+    const units = Number(l && l.units), total = Number(l && l.lineTotal);
+    if (!l || !str(l.name, 100) || !Number.isInteger(units) || units < 1 || units > 5000 || !Number.isFinite(total) || total < 0 || total > 100000) {
+      return res.status(400).json({ error: 'Each line needs name, units (whole number of bottles/cans) and lineTotal (dollars).' });
+    }
+    lines.push({ name: l.name.trim(), code: typeof l.code === 'string' ? l.code.trim().slice(0, 30) : '', units, lineTotalCents: Math.round(total * 100) });
+  }
+  const saved = db.savePlacedOrder({
+    platform: o.platform.trim().toLowerCase(), vendor: o.vendor.trim(), orderNumber: String(o.orderNumber).trim(), expectedDelivery: o.expectedDelivery, lines,
+  });
+  console.log(`[orders] Recorded ${saved.platform} order ${saved.orderNumber} (${saved.vendor}, ${lines.length} lines, delivery ${saved.expectedDelivery}).`);
+  res.json({ ok: true, id: saved.id, lines: lines.length });
+});
+
 // --- GET /inventory/new — owner uploads a receipt photo ---
 app.get('/inventory/new', requireManagerPermission('inventory'), (req, res) => {
   res.send(`
@@ -1069,10 +1104,31 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
     // owners if anything was changed on the review screen.
     const baselineLines = [];
 
+    // Check the invoice against what was ordered on the ordering platform
+    // (orders are recorded when placed), if any order is on file.
+    const matchedItems = lines.map((line) => findBestItemMatch(line.displayName || line.name, items, line.code));
+    const itemIdByName = (name) => { const t = normalizeItemName(name); const it = items.find((x) => normalizeItemName(x.name) === t); return it ? it.id : null; };
+    let orderResult = { hasOrders: false, matches: lines.map(() => null), issues: [] };
+    try {
+      orderResult = orderCheck.compareInvoiceToOrders(
+        lines.map((l, i) => ({ name: l.displayName || l.name, code: l.code, itemId: matchedItems[i] ? matchedItems[i].id : null, count: l.count, lineTotal: l.lineTotal })),
+        db.getOpenPlacedOrders(),
+        itemIdByName
+      );
+      if (orderResult.issues.length && !(req.actor && req.actor.isOwner)) {
+        const alertText = orderCheck.formatOrderCheckAlert(req.actor && req.actor.name, orderResult.issues);
+        console.warn(`[inventory] ${alertText.replace(/\n/g, ' | ')}`);
+        await sms.notifyOwners(alertText);
+      }
+    } catch (err) {
+      console.error('Order check failed:', err.message);
+    }
+
     const rowsHtml = lines
       .map((line, i) => {
         const lookupName = line.displayName || line.name;
-        const match = findBestItemMatch(lookupName, items, line.code);
+        const match = matchedItems[i];
+        const orderMatch = orderResult.matches[i];
 
         // A per-item override (e.g. a cheap sparkling wine poured in much
         // bigger glasses than a standard 1.5oz liquor pour) always wins;
@@ -1086,16 +1142,24 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
           : line.sizeMl === 1000 ? line.count * DRINKS_PER_1L
           : line.count;
         // Cost per drink = what the line cost on the invoice / the drinks it makes.
-        const lineTotal = Number.isFinite(line.lineTotal) && line.lineTotal > 0 ? line.lineTotal : null;
+        // If this line is on a recorded order, the ORDER's price is the trusted
+        // cost (the invoice reading is only what gets checked against it).
+        let lineTotal = Number.isFinite(line.lineTotal) && line.lineTotal > 0 ? line.lineTotal : null;
+        const orderUnit = orderMatch ? orderCheck.orderUnitCostCents(orderMatch.line) : null;
+        if (orderUnit && line.count > 0) lineTotal = (orderUnit * line.count) / 100;
         const costCents = lineTotal && drinks > 0 ? Math.round((lineTotal * 100) / drinks) : null;
-        baselineLines.push({ index: i, name: lookupName, units: line.count, drinks, lineTotalCents: lineTotal ? Math.round(lineTotal * 100) : null });
+        baselineLines.push({
+          index: i, name: lookupName, units: line.count, drinks,
+          lineTotalCents: lineTotal ? Math.round(lineTotal * 100) : null,
+          orderRef: orderMatch ? { orderId: orderMatch.order.id, lineIndex: orderMatch.lineIndex } : null,
+        });
         const sizeLabel = line.sizeMl ? `${line.sizeMl}ml` : (line.rawSize || 'unknown size');
         const codeNote = line.code ? ` (code ${line.code})` : '';
         const nameNote = lookupName !== line.name ? `"${line.name}" → ${lookupName}` : `"${line.name}"`;
         const caseNote = line.caseCount && line.unitsPerCase
           ? ` (${line.caseCount} case${line.caseCount === 1 ? '' : 's'} × ${line.unitsPerCase}/case)`
           : '';
-        const receiptNote = `From receipt: ${nameNote}${codeNote} — ${line.count}${caseNote} × ${sizeLabel}`;
+        const receiptNote = `From receipt: ${nameNote}${codeNote} — ${line.count}${caseNote} × ${sizeLabel}${orderMatch ? ` · cost from order #${orderMatch.order.orderNumber}` : ''}`;
 
         return renderInventoryRow(i, match, drinks, receiptNote, match ? null : lookupName, line.code, line.count, costCents, lineTotal);
       })
@@ -1107,9 +1171,12 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
       uploadedByIsOwner: !!(req.actor && req.actor.isOwner),
       lines: baselineLines,
     });
-    const reviewNotice = req.actor && req.actor.isOwner
+    const orderBanner = orderResult.issues.length
+      ? `<div class="error-banner"><strong>This invoice doesn't match the order:</strong><br>${orderResult.issues.map((c) => escapeHtml(orderCheck.describeIssue(c))).join('<br>')}<br>Check the delivery before adding it.</div>`
+      : '';
+    const reviewNotice = orderBanner + (req.actor && req.actor.isOwner
       ? ''
-      : '<p class="subtitle">Any change you make to the invoice amounts is reported to the owners.</p>';
+      : '<p class="subtitle">Any change you make to the invoice amounts is reported to the owners.</p>');
 
     res.send(`
       <!DOCTYPE html>
@@ -1392,6 +1459,8 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
   try {
     const baseline = receiptToken ? db.getReceiptBaseline(receiptToken) : null;
     if (receiptToken) db.removeReceiptBaseline(receiptToken);
+    // Lines that arrived are no longer waiting on their order.
+    if (baseline) db.markPlacedOrderLinesReceived(baseline.lines.map((l) => l.orderRef).filter(Boolean));
     const actorIsOwner = !!(req.actor && req.actor.isOwner);
     if (!actorIsOwner) {
       const changes = baseline ? findInvoiceChanges(baseline, submittedRows) : null;

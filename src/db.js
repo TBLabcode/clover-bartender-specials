@@ -38,6 +38,7 @@ function readDb() {
       nextCoverageRequestNumber: 0,
       drinksPerUnitOverrides: {},
       receiptBaselines: {},
+      placedOrders: {},
     };
   }
   const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -52,6 +53,7 @@ function readDb() {
   if (!data.nextCoverageRequestNumber) data.nextCoverageRequestNumber = 0;
   if (!data.drinksPerUnitOverrides) data.drinksPerUnitOverrides = {};
   if (!data.receiptBaselines) data.receiptBaselines = {};
+  if (!data.placedOrders) data.placedOrders = {};
   return data;
 }
 
@@ -419,7 +421,48 @@ function getLastSocialPostAt() {
   return readDb().lastSocialPostAt || 0;
 }
 
+// --- Placed orders: what was ordered on a distributor's ordering platform
+// (ABC portal, DSDLink) and at what price, recorded when the order is placed
+// so the delivery invoice can be checked against it. ---
+
+const PLACED_ORDER_KEEP_MS = 60 * 24 * 60 * 60 * 1000;
+
+function savePlacedOrder(order) {
+  const data = readDb();
+  const cutoff = Date.now() - PLACED_ORDER_KEEP_MS;
+  for (const [id, o] of Object.entries(data.placedOrders)) {
+    if (!o.recordedAt || o.recordedAt < cutoff) delete data.placedOrders[id];
+  }
+  const id = `${order.platform}-${order.orderNumber}`;
+  // Re-sending the same order replaces it, but keeps what was already received.
+  const prev = data.placedOrders[id];
+  const lines = order.lines.map((l, i) => ({ ...l, receivedAt: prev && prev.lines[i] && prev.lines[i].name === l.name ? prev.lines[i].receivedAt : undefined }));
+  data.placedOrders[id] = { ...order, id, lines, recordedAt: Date.now() };
+  writeDb(data);
+  return data.placedOrders[id];
+}
+
+// Orders with something still to arrive, expected within a window around today.
+function getOpenPlacedOrders() {
+  const lo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+  const hi = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+  return Object.values(readDb().placedOrders).filter((o) => o.expectedDelivery >= lo && o.expectedDelivery <= hi && o.lines.some((l) => !l.receivedAt));
+}
+
+// refs: [{ orderId, lineIndex }]
+function markPlacedOrderLinesReceived(refs) {
+  const data = readDb();
+  for (const r of refs) {
+    const o = data.placedOrders[r.orderId];
+    if (o && o.lines[r.lineIndex]) o.lines[r.lineIndex].receivedAt = Date.now();
+  }
+  writeDb(data);
+}
+
 module.exports = {
+  savePlacedOrder,
+  getOpenPlacedOrders,
+  markPlacedOrderLinesReceived,
   recordSocialPost,
   getLastSocialPostAt,
   saveReceiptBaseline,
