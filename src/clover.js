@@ -60,6 +60,7 @@ async function getItems() {
     name: item.name,
     price: item.price,
     code: item.code || '',
+    cost: item.cost || 0,
   }));
 }
 
@@ -76,15 +77,16 @@ async function getItem(itemId) {
 }
 
 // Creates a brand-new Clover item. priceCents must be a whole number of cents.
-async function createItem(name, priceCents, code) {
+async function createItem(name, priceCents, code, costCents) {
   if (DRY_RUN) {
     const id = `MOCKNEW${Date.now()}`;
-    console.log(`[DRY RUN] Would create new Clover item "${name}" at ${priceCents} cents (code: ${code || 'none'})`);
-    return { id, name, price: priceCents, code: code || '' };
+    console.log(`[DRY RUN] Would create new Clover item "${name}" at ${priceCents} cents (code: ${code || 'none'}, cost: ${costCents == null ? 'none' : costCents + ' cents'})`);
+    return { id, name, price: priceCents, code: code || '', cost: costCents || 0 };
   }
 
   const body = { name, price: priceCents };
   if (code) body.code = code;
+  if (Number.isInteger(costCents) && costCents > 0) body.cost = costCents;
   const res = await client.post(`/v3/merchants/${merchantId}/items`, body);
   return res.data;
 }
@@ -99,6 +101,18 @@ async function updateItemPrice(itemId, priceCents) {
   const res = await client.post(`/v3/merchants/${merchantId}/items/${itemId}`, {
     price: priceCents,
   });
+  return res.data;
+}
+
+// Update an item's cost (what one drink costs us, in whole cents). Clover's
+// own "cost" field — shown in its item and profit reports.
+async function updateItemCost(itemId, costCents) {
+  if (DRY_RUN) {
+    console.log(`[DRY RUN] Would set item ${itemId} cost to ${costCents} cents on Clover`);
+    return { id: itemId, cost: costCents };
+  }
+
+  const res = await client.post(`/v3/merchants/${merchantId}/items/${itemId}`, { cost: costCents });
   return res.data;
 }
 
@@ -278,6 +292,7 @@ module.exports = {
   getItem,
   createItem,
   updateItemPrice,
+  updateItemCost,
   getOrdersBetween,
   getPaymentsBetween,
   getCashEventsBetween,

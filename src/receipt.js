@@ -11,8 +11,8 @@ const DRY_RUN = process.env.RECEIPT_DRY_RUN === 'true';
 const RECEIPT_MODEL = process.env.RECEIPT_MODEL || 'claude-sonnet-5';
 
 const MOCK_LINES = [
-  { name: 'GREY GOOSE 750', displayName: 'Grey Goose', code: 'GG750', sizeMl: 750, caseCount: null, unitsPerCase: null, count: 6 },
-  { name: 'COORS LT 24PK CAN', displayName: 'Coors Light', code: '', sizeMl: null, rawSize: '24-pack cans', caseCount: 1, unitsPerCase: 24, count: 24 },
+  { name: 'GREY GOOSE 750', displayName: 'Grey Goose', code: 'GG750', sizeMl: 750, caseCount: null, unitsPerCase: null, count: 6, lineTotal: 189.0 },
+  { name: 'COORS LT 24PK CAN', displayName: 'Coors Light', code: '', sizeMl: null, rawSize: '24-pack cans', caseCount: 1, unitsPerCase: 24, count: 24, lineTotal: 21.41 },
 ];
 
 // Returns an array of line items extracted from the photo:
@@ -30,6 +30,10 @@ const MOCK_LINES = [
 //   count         - TOTAL individual bottles/units received. When the receipt shows a case
 //                   quantity and a units-per-case count, this MUST be caseCount * unitsPerCase,
 //                   not the raw case number.
+//   lineTotal     - the total dollars billed for this whole line (the extended/"Ext" amount
+//                   for the line, after any discount, before tax or deposits), as a number;
+//                   null if not printed. The app divides this by the number of drinks to get
+//                   the cost per drink.
 async function extractReceiptLines(imageBuffer, mimeType) {
   if (DRY_RUN) {
     console.log('[DRY RUN] Would send receipt photo to Claude for extraction');
@@ -105,9 +109,13 @@ async function extractReceiptLines(imageBuffer, mimeType) {
                 'unitsPerCase whenever both are known — never just the raw case number or the raw sub-pack ' +
                 'number. If the invoice already states an individual unit/bottle quantity directly with no ' +
                 'case structure at all, use that instead and leave caseCount/unitsPerCase null.\n\n' +
+                '- "lineTotal": the total dollars billed for this ENTIRE line (the extended / "Ext" / ' +
+                '"Amount" column for the line, i.e. unit price times quantity, after any line discount), ' +
+                'as a plain number like 189.00 with no $ sign. Not the per-bottle or per-case price. ' +
+                'null if the line shows no price.\n\n' +
                 'Respond with ONLY a JSON array, no other text, in this exact shape: ' +
                 '[{"name": "...", "displayName": "...", "code": "...", "sizeMl": 750, "rawSize": "", ' +
-                '"caseCount": null, "unitsPerCase": null, "count": 6}]',
+                '"caseCount": null, "unitsPerCase": null, "count": 6, "lineTotal": 189.00}]',
             },
           ],
         },

@@ -2,8 +2,8 @@
 // server-side when it was read) with what was actually confirmed, so the
 // owners hear about any amount that was changed, dropped or added.
 
-// baseline.lines: [{ index, name, units, drinks }]  — from the invoice.
-// submitted:      [{ originalIndex, drinks, name }] — from the review form.
+// baseline.lines: [{ index, name, units, drinks, lineTotalCents }]  — from the invoice.
+// submitted:      [{ originalIndex, drinks, name, costCents }] — from the review form.
 //                 originalIndex is empty for rows added by hand.
 function findInvoiceChanges(baseline, submitted) {
   const changes = [];
@@ -17,7 +17,20 @@ function findInvoiceChanges(baseline, submitted) {
       continue;
     }
     const entered = rows.reduce((sum, r) => sum + (Number.isFinite(r.drinks) ? r.drinks : 0), 0);
-    if (entered !== expected) changes.push({ type: 'changed', name: line.name, expected, entered, units: line.units });
+    const qtyChanged = entered !== expected;
+
+    // Cost per drink: it follows the invoice's line total divided by the
+    // drinks entered, so only a cost that was typed over (not one that moved
+    // because the quantity did) counts as a change.
+    let costChanged = false, costExpected = null, costEntered = null;
+    if (line.lineTotalCents > 0 && entered > 0) {
+      costExpected = Math.round(line.lineTotalCents / entered);
+      costEntered = rows[0].costCents;
+      costChanged = !Number.isFinite(costEntered) || Math.abs(costEntered - costExpected) > 1;
+    }
+    if (qtyChanged || costChanged) {
+      changes.push({ type: 'changed', name: line.name, expected, entered, units: line.units, qtyChanged, costChanged, costExpected, costEntered });
+    }
   }
 
   for (const r of submitted) {
@@ -30,6 +43,7 @@ function findInvoiceChanges(baseline, submitted) {
 }
 
 const MAX_LINES_IN_TEXT = 8;
+const money = (cents) => `$${(cents / 100).toFixed(2)}`;
 
 // Text for the owners. `changes` is null when the invoice record couldn't be
 // found (so nothing could be checked) — say so rather than stay silent.
@@ -40,7 +54,12 @@ function formatInvoiceAlert(who, changes) {
   }
   const invoiceQty = (c) => (c.units ? `${c.units} (${c.expected} drinks)` : `${c.expected} drinks`);
   const lines = changes.map((c) => {
-    if (c.type === 'changed') return `${c.name}: invoice ${invoiceQty(c)}, changed to ${c.entered} drinks`;
+    if (c.type === 'changed') {
+      const parts = [];
+      if (c.qtyChanged) parts.push(`invoice ${invoiceQty(c)}, changed to ${c.entered} drinks`);
+      if (c.costChanged) parts.push(`invoice cost ${money(c.costExpected)}/drink, changed to ${Number.isFinite(c.costEntered) ? `${money(c.costEntered)}/drink` : 'blank'}`);
+      return `${c.name}: ${parts.join('; ')}`;
+    }
     if (c.type === 'removed') return `${c.name}: invoice ${invoiceQty(c)}, left off (0)`;
     return `${c.name}: not on invoice, added ${c.entered} drinks`;
   });

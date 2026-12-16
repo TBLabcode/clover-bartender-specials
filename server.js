@@ -105,7 +105,7 @@ function findBestItemMatch(extractedName, items, extractedCode) {
   return best;
 }
 
-function renderInventoryRow(index, matchedItem, drinksValue, receiptNote, unmatchedName, unmatchedCode, originalCount) {
+function renderInventoryRow(index, matchedItem, drinksValue, receiptNote, unmatchedName, unmatchedCode, originalCount, costCents, lineTotal) {
   const startNew = !matchedItem && unmatchedName;
   return `
     <div class="item-row" data-mode="${startNew ? 'new' : 'existing'}">
@@ -128,6 +128,10 @@ function renderInventoryRow(index, matchedItem, drinksValue, receiptNote, unmatc
       </p>
       <label>Drinks to add</label>
       <input type="number" class="drinks-input" name="drinksToAdd" step="1" min="1" value="${drinksValue}" />
+      <label>Cost per drink ($)</label>
+      <input type="number" class="cost-input" name="costPerDrink" step="0.01" min="0" value="${costCents != null ? (costCents / 100).toFixed(2) : ''}" placeholder="not on the invoice" />
+      <input type="hidden" class="line-total-input" name="lineTotal" value="${Number.isFinite(lineTotal) ? lineTotal : ''}" />
+      <p class="subtitle cost-note" style="margin: 6px 0 0;">${matchedItem && matchedItem.cost ? `Clover has $${(matchedItem.cost / 100).toFixed(2)} per drink now.` : ''}</p>
       ${receiptNote ? `<p class="subtitle" style="margin: 6px 0 0;">${receiptNote}</p>` : ''}
       <input type="hidden" name="originalIndex" value="${index}" />
       <input type="hidden" class="original-count-input" name="originalCount" value="${originalCount || ''}" />
@@ -674,6 +678,8 @@ app.get('/specials/new', requireBartenderAuth, requireCurrentConsent, async (req
               hiddenInput.value = item.id;
               searchInput.value = item.name;
               resultsList.style.display = 'none';
+              const note = row.querySelector('.cost-note');
+              if (note) note.textContent = item.cost ? 'Clover has $' + (item.cost / 100).toFixed(2) + ' per drink now.' : '';
             });
 
             removeBtn.addEventListener('click', () => {
@@ -1055,7 +1061,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
 
     const lines = await receipt.extractReceiptLines(imageBuffer, mimeType);
     const items = await clover.getItems();
-    const itemsJson = JSON.stringify(items.map((i) => ({ id: i.id, name: i.name }))).replace(/</g, '\\u003c');
+    const itemsJson = JSON.stringify(items.map((i) => ({ id: i.id, name: i.name, cost: i.cost || 0 }))).replace(/</g, '\\u003c');
     const drinksPerUnitOverrides = db.getDrinksPerUnitOverrides();
 
     // What the invoice itself says for each line (name, units, drinks the
@@ -1079,7 +1085,10 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
           : line.sizeMl === 750 ? line.count * DRINKS_PER_750ML
           : line.sizeMl === 1000 ? line.count * DRINKS_PER_1L
           : line.count;
-        baselineLines.push({ index: i, name: lookupName, units: line.count, drinks });
+        // Cost per drink = what the line cost on the invoice / the drinks it makes.
+        const lineTotal = Number.isFinite(line.lineTotal) && line.lineTotal > 0 ? line.lineTotal : null;
+        const costCents = lineTotal && drinks > 0 ? Math.round((lineTotal * 100) / drinks) : null;
+        baselineLines.push({ index: i, name: lookupName, units: line.count, drinks, lineTotalCents: lineTotal ? Math.round(lineTotal * 100) : null });
         const sizeLabel = line.sizeMl ? `${line.sizeMl}ml` : (line.rawSize || 'unknown size');
         const codeNote = line.code ? ` (code ${line.code})` : '';
         const nameNote = lookupName !== line.name ? `"${line.name}" → ${lookupName}` : `"${line.name}"`;
@@ -1088,7 +1097,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
           : '';
         const receiptNote = `From receipt: ${nameNote}${codeNote} — ${line.count}${caseNote} × ${sizeLabel}`;
 
-        return renderInventoryRow(i, match, drinks, receiptNote, match ? null : lookupName, line.code, line.count);
+        return renderInventoryRow(i, match, drinks, receiptNote, match ? null : lookupName, line.code, line.count, costCents, lineTotal);
       })
       .join('');
 
@@ -1182,6 +1191,18 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
               rowCount--;
               updateRowControls();
             });
+
+            // Cost per drink follows the invoice line total / drinks, until
+            // someone types over it.
+            const drinksInput = row.querySelector('.drinks-input');
+            const costInput = row.querySelector('.cost-input');
+            const lineTotalInput = row.querySelector('.line-total-input');
+            let costTouched = false;
+            costInput.addEventListener('input', () => { costTouched = true; });
+            drinksInput.addEventListener('input', () => {
+              const lt = parseFloat(lineTotalInput.value), d = parseFloat(drinksInput.value);
+              if (!costTouched && lt > 0 && d > 0) costInput.value = (Math.round((lt * 100) / d) / 100).toFixed(2);
+            });
           }
 
           function addRow() {
@@ -1209,6 +1230,10 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
               </p>
               <label>Drinks to add</label>
               <input type="number" class="drinks-input" name="drinksToAdd" step="1" min="1" />
+              <label>Cost per drink ($)</label>
+              <input type="number" class="cost-input" name="costPerDrink" step="0.01" min="0" placeholder="optional" />
+              <input type="hidden" class="line-total-input" name="lineTotal" value="" />
+              <p class="subtitle cost-note" style="margin: 6px 0 0;"></p>
               <button type="button" class="remove-row-btn danger">Remove item</button>
             \`;
             rowsContainer.appendChild(row);
@@ -1282,6 +1307,8 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
   const drinksToAdd = [].concat(req.body.drinksToAdd || []).map((n) => parseInt(n, 10));
   const originalIndexes = [].concat(req.body.originalIndex || []);
   const originalCounts = [].concat(req.body.originalCount || []).map((n) => parseFloat(n));
+  // Cost per drink for every row (blank = leave Clover's cost alone), in whole cents.
+  const costCentsList = [].concat(req.body.costPerDrink || []).map((v) => (String(v).trim() === '' ? null : dollarsToCents(v)));
   // Checkboxes only submit a value when checked, so this is just the set of
   // originalIndex values for rows where "remember this ratio" was ticked —
   // not positionally aligned with the arrays above, matched via originalIndexes instead.
@@ -1315,18 +1342,40 @@ app.post('/inventory/confirm', requireManagerPermission('inventory'), async (req
       originalIndex: originalIndexes[i],
       drinks: drinksToAdd[i],
       name: newItemNames[i] || itemIds[i],
+      costCents: costCentsList[i],
     });
     try {
       let item;
       if (itemIds[i]) {
         item = await clover.getItem(itemIds[i]);
       } else {
-        item = await clover.createItem(newItemNames[i], newItemPriceCents[i], newItemCodes[i]);
+        const newCost = Number.isFinite(costCentsList[i]) && costCentsList[i] > 0 ? costCentsList[i] : undefined;
+        item = await clover.createItem(newItemNames[i], newItemPriceCents[i], newItemCodes[i], newCost);
       }
       const newQuantity = await clover.addToItemStock(item.id, drinksToAdd[i]);
       submittedRows[i].name = item.name;
       const newTag = itemIds[i] ? '' : ' (new item)';
-      succeeded.push(`${item.name}${newTag}: +${drinksToAdd[i]} (now ${newQuantity})`);
+
+      // Cost per drink from the invoice goes onto the Clover item, so its
+      // profit reports stay current. Never undoes the stock update if it fails.
+      let costNote = '';
+      const costCents = costCentsList[i];
+      if (Number.isFinite(costCents) && costCents > 0) {
+        const oldCost = item.cost || 0;
+        if (!itemIds[i]) {
+          costNote = ` · cost $${(costCents / 100).toFixed(2)}/drink`;
+        } else if (costCents !== oldCost) {
+          try {
+            await clover.updateItemCost(item.id, costCents);
+            costNote = oldCost
+              ? ` · cost $${(costCents / 100).toFixed(2)}/drink (was $${(oldCost / 100).toFixed(2)})`
+              : ` · cost set to $${(costCents / 100).toFixed(2)}/drink`;
+          } catch (costErr) {
+            costNote = ` · ⚠️ cost not updated (${costErr.message})`;
+          }
+        }
+      }
+      succeeded.push(`${item.name}${newTag}: +${drinksToAdd[i]} (now ${newQuantity})${costNote}`);
 
       if (rememberedIndexes.has(originalIndexes[i]) && Number.isFinite(originalCounts[i]) && originalCounts[i] > 0) {
         db.setDrinksPerUnitOverride(item.id, drinksToAdd[i] / originalCounts[i]);
