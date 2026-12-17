@@ -39,6 +39,7 @@ function readDb() {
       drinksPerUnitOverrides: {},
       receiptBaselines: {},
       placedOrders: {},
+      processedMail: {},
     };
   }
   const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -54,6 +55,7 @@ function readDb() {
   if (!data.drinksPerUnitOverrides) data.drinksPerUnitOverrides = {};
   if (!data.receiptBaselines) data.receiptBaselines = {};
   if (!data.placedOrders) data.placedOrders = {};
+  if (!data.processedMail) data.processedMail = {};
   return data;
 }
 
@@ -434,12 +436,72 @@ function savePlacedOrder(order) {
     if (!o.recordedAt || o.recordedAt < cutoff) delete data.placedOrders[id];
   }
   const id = `${order.platform}-${order.orderNumber}`;
-  // Re-sending the same order replaces it, but keeps what was already received.
   const prev = data.placedOrders[id];
-  const lines = order.lines.map((l, i) => ({ ...l, receivedAt: prev && prev.lines[i] && prev.lines[i].name === l.name ? prev.lines[i].receivedAt : undefined }));
-  data.placedOrders[id] = { ...order, id, lines, recordedAt: Date.now() };
+  // The order as someone entered it. If the vendor's confirmation email has
+  // already been read, the confirmed lines stay what the invoice is checked
+  // against; the entered lines are only kept for comparison.
+  if (prev && prev.confirmation) {
+    data.placedOrders[id] = { ...prev, enteredLines: order.lines, source: prev.source === 'email' ? 'both' : prev.source };
+  } else {
+    // Re-sending the same order replaces it, but keeps what was already received.
+    const lines = order.lines.map((l, i) => ({ ...l, receivedAt: prev && prev.lines[i] && prev.lines[i].name === l.name ? prev.lines[i].receivedAt : undefined }));
+    data.placedOrders[id] = { ...order, id, lines, enteredLines: order.lines, source: order.source || 'entered', recordedAt: Date.now(), alerts: prev ? prev.alerts : undefined };
+  }
   writeDb(data);
   return data.placedOrders[id];
+}
+
+function getPlacedOrders() {
+  return Object.values(readDb().placedOrders);
+}
+
+// Merges a read confirmation email into an order (creating the order if
+// nobody entered it first). The confirmed lines become what the delivery
+// invoice is checked against.
+function confirmPlacedOrder({ platform, orderNumber, vendor, expectedDelivery, lines, messageId }) {
+  const data = readDb();
+  const id = `${platform}-${orderNumber}`;
+  const prev = data.placedOrders[id];
+  const keepReceived = (l) => {
+    const old = prev && prev.lines.find((x) => x.name === l.name || (x.code && x.code === l.code));
+    return old ? old.receivedAt : undefined;
+  };
+  data.placedOrders[id] = {
+    ...(prev || { source: 'email', enteredLines: null }),
+    id, platform, orderNumber,
+    vendor: (prev && prev.vendor) || vendor,
+    expectedDelivery: expectedDelivery || (prev && prev.expectedDelivery),
+    lines: lines.map((l) => ({ ...l, receivedAt: keepReceived(l) })),
+    source: prev ? (prev.source === 'email' ? 'email' : 'both') : 'email',
+    confirmation: { at: Date.now(), messageId: messageId || null },
+    recordedAt: Date.now(),
+  };
+  writeDb(data);
+  return data.placedOrders[id];
+}
+
+// One-time flags so an alert is only ever texted once per order.
+function flagPlacedOrder(id, key) {
+  const data = readDb();
+  const o = data.placedOrders[id];
+  if (!o) return false;
+  o.alerts = o.alerts || {};
+  if (o.alerts[key]) return false;
+  o.alerts[key] = Date.now();
+  writeDb(data);
+  return true;
+}
+
+function isMailProcessed(messageId) {
+  return !!(messageId && readDb().processedMail[messageId]);
+}
+function markMailProcessed(messageId, outcome) {
+  if (!messageId) return;
+  const data = readDb();
+  const cutoff = Date.now() - 90 * 864e5;
+  for (const [k, v] of Object.entries(data.processedMail)) if (v.at < cutoff) delete data.processedMail[k];
+  data.processedMail[messageId] = { at: Date.now(), outcome };
+  writeDb(data);
 }
 
 // Orders with something still to arrive, expected within a window around today.
@@ -461,6 +523,11 @@ function markPlacedOrderLinesReceived(refs) {
 
 module.exports = {
   savePlacedOrder,
+  getPlacedOrders,
+  confirmPlacedOrder,
+  flagPlacedOrder,
+  isMailProcessed,
+  markMailProcessed,
   getOpenPlacedOrders,
   markPlacedOrderLinesReceived,
   recordSocialPost,

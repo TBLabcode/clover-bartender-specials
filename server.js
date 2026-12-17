@@ -1107,7 +1107,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
     // Check the invoice against what was ordered on the ordering platform
     // (orders are recorded when placed), if any order is on file.
     const matchedItems = lines.map((line) => findBestItemMatch(line.displayName || line.name, items, line.code));
-    const itemIdByName = (name) => { const t = normalizeItemName(name); const it = items.find((x) => normalizeItemName(x.name) === t); return it ? it.id : null; };
+    const itemIdByName = (name, code) => { const it = findBestItemMatch(name, items, code); return it ? it.id : null; };
     let orderResult = { hasOrders: false, matches: lines.map(() => null), issues: [] };
     try {
       orderResult = orderCheck.compareInvoiceToOrders(
@@ -2547,4 +2547,6 @@ app.listen(PORT, () => {
     console.log('TWILIO_DRY_RUN: Twilio texts are logged, not sent for real.');
   }
   scheduler.start();
+  // Order confirmations emailed to the orders inbox, and the next-day "did it arrive" check.
+  require('./src/orderMail').start({ db, receipt: require('./src/receipt'), notifyOwners: (text) => sms.notifyOwners(text) });
 });

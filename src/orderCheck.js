@@ -9,11 +9,22 @@
 
 const money = (cents) => `$${(cents / 100).toFixed(2)}`;
 const MAX_LINES_IN_TEXT = 8;
+const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+// Last resort when neither the code nor the Clover item lines up: the names themselves.
+function sameProduct(a, b) {
+  const na = norm(a), nb = norm(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+  const wa = new Set(na.split(' ')), wb = new Set(nb.split(' '));
+  let both = 0;
+  for (const w of wa) if (wb.has(w)) both++;
+  return both / (wa.size + wb.size - both) >= 0.6;
+}
 
 // invoiceLines: [{ name, code, itemId, count, lineTotal }]  (lineTotal in dollars, or null)
 //   itemId = the Clover item the review screen matched this line to, if any.
 // orders:      [{ id, platform, vendor, orderNumber, expectedDelivery, lines: [{ name, code, units, lineTotalCents, receivedAt }] }]
-// resolveItemId(name) -> Clover item id for an order line's (exact Clover) name, or null.
+// resolveItemId(name, code) -> Clover item id for an order line, or null.
 //
 // Returns { hasOrders, matches, issues }:
 //   matches[i] = { order, lineIndex, line } for invoice line i, or null
@@ -24,7 +35,7 @@ function compareInvoiceToOrders(invoiceLines, orders, resolveItemId) {
   for (const order of orders || []) {
     order.lines.forEach((line, lineIndex) => {
       if (line.receivedAt) return;
-      pool.push({ order, lineIndex, line, itemId: resolveItemId(line.name), used: false });
+      pool.push({ order, lineIndex, line, itemId: resolveItemId(line.name, line.code), used: false });
     });
   }
   if (pool.length === 0) return result;
@@ -38,7 +49,7 @@ function compareInvoiceToOrders(invoiceLines, orders, resolveItemId) {
     const hit = pool.find((p) => !p.used && (
       (code && String(p.line.code || '').trim().toLowerCase() === code) ||
       (inv.itemId && p.itemId && p.itemId === inv.itemId)
-    ));
+    )) || pool.find((p) => !p.used && sameProduct(inv.name, p.line.name));
     if (!hit) {
       result.issues.push({ type: 'unordered', name: inv.name, count: inv.count });
       return;
