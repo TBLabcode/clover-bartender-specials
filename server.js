@@ -1281,7 +1281,7 @@ app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploa
 
     const lines = [
       `Facebook: ${result.facebook.success ? 'posted' : `failed — ${result.facebook.error}`}`,
-      `Instagram: ${result.instagram.success ? 'posted' : `failed — ${result.instagram.error}`}`,
+      `Instagram: ${result.instagram.success ? 'posted' : result.instagram.skipped ? 'not connected yet' : `failed — ${result.instagram.error}`}`,
     ];
 
     res.send(`
@@ -2841,8 +2841,10 @@ app.post('/sms/incoming', verifyTwilioRequest, async (req, res) => {
     return res.send('<Response></Response>');
   }
 
+  // \s* (not \s+) so "YES1a2b3c" and "YES 1a2b3c" both work: a fast phone
+  // keyboard doesn't always get the space in.
   const match =
-    body.match(/^(YES|NO)\s+([a-zA-Z0-9]+)$/i) || body.match(/^(YES|NO)$/i);
+    body.match(/^(YES|NO)\s*([a-zA-Z0-9]+)$/i) || body.match(/^(YES|NO)$/i);
   if (!match) {
     return res.send('<Response><Message>Reply "YES [code]" to approve or "NO [code]" to deny a special.</Message></Response>');
   }
