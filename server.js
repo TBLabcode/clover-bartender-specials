@@ -25,9 +25,11 @@ const { findInvoiceChanges, formatInvoiceAlert } = require('./src/invoiceCheck')
 const orderCheck = require('./src/orderCheck');
 const { prepareReceiptImage, prepareInstagramImage } = require('./src/image');
 
-// Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22.
+// Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22,
+// a 700ml bottle (e.g. Siete Leguas) ~16.
 const DRINKS_PER_750ML = 17;
 const DRINKS_PER_1L = 22;
+const DRINKS_PER_700ML = 16;
 
 // See src/sms.js for what this version number means and where it's enforced
 // on the sending side — this file's requireCurrentConsent uses the same
@@ -1139,6 +1141,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
         const drinks =
           override != null ? Math.round(line.count * override)
           : line.sizeMl === 750 ? line.count * DRINKS_PER_750ML
+          : line.sizeMl === 700 ? line.count * DRINKS_PER_700ML
           : line.sizeMl === 1000 ? line.count * DRINKS_PER_1L
           : line.count;
         // Cost per drink = what the line cost on the invoice / the drinks it makes.
