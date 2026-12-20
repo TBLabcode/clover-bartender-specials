@@ -113,6 +113,60 @@ function passedSenderChecks(authHeader) {
   return /dkim=pass/.test(h) || /spf=pass/.test(h);
 }
 
+// --- Weekly scorecard -------------------------------------------------------
+// Every Monday the owners get one text: for each order due last week, was it
+// entered, did the vendor confirm it, and has the invoice been uploaded. It also
+// says which usual vendors had no order recorded at all. Editable list below.
+const EXPECTED_WEEKLY = [
+  { label: 'ABC liquor', test: (o) => /abc/i.test(`${o.platform || ''} ${o.vendor || ''}`) },
+  { label: 'Adams beer', test: (o) => /adams/i.test(o.vendor || '') },
+  { label: 'Coastal beer', test: (o) => /coastal/i.test(o.vendor || '') },
+];
+const shortVendor = (o) => (/abc/i.test(`${o.platform || ''} ${o.vendor || ''}`) ? 'ABC' : String(o.vendor || o.platform || 'Order').split(/[\s-]/)[0]);
+const mdLabel = (ymd) => { const m = String(ymd || '').match(/^\d{4}-(\d{2})-(\d{2})$/); return m ? `${Number(m[1])}/${Number(m[2])}` : '?'; };
+
+// orders: placed orders (db.getPlacedOrders()). Returns { text, problems }.
+function buildScorecard(orders, { now = Date.now(), mailbox = false } = {}) {
+  const dayMs = 864e5;
+  const start = ymdLocal(new Date(now - 7 * dayMs));
+  const end = ymdLocal(new Date(now - 1 * dayMs));
+  const inWeek = (o) => o.expectedDelivery >= start && o.expectedDelivery <= end;
+  const stale = (o) => o.expectedDelivery < start && (now - Date.parse(o.expectedDelivery)) / dayMs < 21 && (o.lines || []).some((l) => !l.receivedAt);
+  const shown = (orders || []).filter((o) => o.expectedDelivery && (inWeek(o) || stale(o)))
+    .sort((a, b) => String(a.expectedDelivery).localeCompare(String(b.expectedDelivery)));
+  const out = [];
+  let problems = 0;
+  for (const o of shown) {
+    const parts = [];
+    const bad = [];
+    parts.push(o.enteredLines ? 'entered' : 'not entered here');
+    if (mailbox) {
+      if (!o.confirmation) { parts.push('NO CONFIRMATION'); bad.push(1); }
+      else if (o.enteredLines && compareEnteredToConfirmed(o.enteredLines, o.lines).issues.length) {
+        parts.push(`confirmation differs (${compareEnteredToConfirmed(o.enteredLines, o.lines).issues.length})`); bad.push(1);
+      } else parts.push('confirmed');
+    }
+    const lines = o.lines || [];
+    const missing = lines.filter((l) => !l.receivedAt);
+    if (!lines.length || missing.length === 0) parts.push('invoice in');
+    else if (missing.length === lines.length) { parts.push('NO INVOICE'); bad.push(1); }
+    else {
+      const names = missing.slice(0, 3).map((l) => l.name);
+      parts.push(`invoice PARTIAL, ${missing.length} of ${lines.length} lines not covered: ${names.join(', ')}${missing.length > names.length ? ', ...' : ''}`);
+      bad.push(1);
+    }
+    if (bad.length) problems++;
+    out.push(`${shortVendor(o)} #${o.orderNumber} (due ${mdLabel(o.expectedDelivery)}): ${parts.join(', ')}`);
+  }
+  const noOrder = EXPECTED_WEEKLY.filter((e) => !(orders || []).some((o) => e.test(o) && o.expectedDelivery >= start && o.expectedDelivery <= end)).map((e) => e.label);
+  problems += noOrder.length;
+  const head = `Weekly order check, deliveries ${mdLabel(start)} to ${mdLabel(end)}:`;
+  const tail = [];
+  if (noOrder.length) tail.push(`No order recorded for: ${noOrder.join(', ')}. If one was placed, it was not entered here.`);
+  tail.push(problems ? 'Please follow up on the items above.' : 'Everything lines up.');
+  return { text: [head, ...(out.length ? out : ['No orders recorded.']), ...tail].join('\n'), problems };
+}
+
 function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date.now() } = {}) {
   async function tell(text) {
     console.log(`[orders-mail] ${text.replace(/\n/g, ' | ')}`);
@@ -295,7 +349,11 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
     return raised;
   }
 
-  return { processMessage, pollOnce, checkOrders, configured, status: () => ({ configured: configured(), lastPoll }), fromParsed };
+  // Builds (and optionally texts) the weekly scorecard.
+  function scorecard() { return buildScorecard(db.getPlacedOrders(), { now: now(), mailbox: configured() }); }
+  async function sendScorecard() { const sc = scorecard(); await tell(sc.text); return sc; }
+
+  return { processMessage, pollOnce, checkOrders, scorecard, sendScorecard, configured, status: () => ({ configured: configured(), lastPoll }), fromParsed };
 }
 
 // The default reader: pasted text first, a PDF or photo attachment as the fallback.
@@ -336,7 +394,11 @@ function start({ db, receipt, notifyOwners }) {
   cron.schedule('5 * * * *', () => {
     mail.checkOrders().catch((err) => console.error('[orders-mail] order check error:', err.message));
   }, { timezone: tz });
+  // Monday 8 AM: one weekly accountability text to the owners (ORDER_SCORECARD_CRON to change).
+  cron.schedule(process.env.ORDER_SCORECARD_CRON || '0 8 * * 1', () => {
+    mail.sendScorecard().catch((err) => console.error('[orders-mail] scorecard error:', err.message));
+  }, { timezone: tz });
   return mail;
 }
 
-module.exports = { makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
+module.exports = { buildScorecard, makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
