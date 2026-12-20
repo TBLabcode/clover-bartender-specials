@@ -98,6 +98,19 @@ function formatConfirmationAlert(order, issues) {
   return `Order check: the ${order.vendor} confirmation for order #${order.orderNumber} (delivery ${order.expectedDelivery}) doesn't match what was entered:\n${shown.join('\n')}`;
 }
 
+// "Order placed" text: sent once when the vendor's confirmation email arrives and
+// matches what was entered. This is the owners' proof that the order went through.
+function formatPlacedNotice(order, { matched = true } = {}) {
+  const isLiquor = /abc/i.test(`${order.platform || ''} ${order.vendor || ''}`);
+  const label = isLiquor ? 'Liquor' : `DSDLink${order.vendor ? ` (${String(order.vendor).split(/\s+-\s+|\s+of\s+/i)[0]})` : ''}`;
+  const lines = order.lines || [];
+  const units = lines.reduce((n, l) => n + (Number(l.units) || 0), 0);
+  const cents = lines.reduce((n, l) => n + (Number(l.lineTotalCents) || 0), 0);
+  const total = cents > 0 ? `, ${money(cents)}` : '';
+  const when = order.expectedDelivery ? ` for ${order.expectedDelivery}` : '';
+  return `${label} order placed: #${order.orderNumber}${when}, ${lines.length} item${lines.length === 1 ? '' : 's'}, ${units} ${isLiquor ? 'bottles' : 'units'}${total}. The vendor's confirmation email matches${matched ? ' what was entered' : ' (no entered copy to compare)'}.`;
+}
+
 // 'dsdlink' / 'abc' if the email says so, else the sender's domain word.
 function detectPlatform(msg) {
   const hay = `${msg.from} ${msg.subject} ${String(msg.text || '').slice(0, 3000)}`;
@@ -258,6 +271,7 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
       lines: confirmedLines, messageId: msg.messageId,
     });
     if (issues.length) await tell(formatConfirmationAlert(saved, issues));
+    else await tell(formatPlacedNotice(saved, { matched: !!entered }));
     return done('confirmed', { orderId: saved.id, entered: !!entered, issues: issues.length });
   }
 
@@ -351,7 +365,13 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
 
   // Builds (and optionally texts) the weekly scorecard.
   function scorecard() { return buildScorecard(db.getPlacedOrders(), { now: now(), mailbox: configured() }); }
-  async function sendScorecard() { const sc = scorecard(); await tell(sc.text); return sc; }
+  async function sendScorecard() {
+    const sc = scorecard();
+    // Until the first order has ever been recorded, the system is not in use yet: say nothing.
+    if (!db.getPlacedOrders().length) { console.log('[orders-mail] scorecard skipped: no orders recorded yet.'); return { ...sc, skipped: true }; }
+    await tell(sc.text);
+    return sc;
+  }
 
   return { processMessage, pollOnce, checkOrders, scorecard, sendScorecard, configured, status: () => ({ configured: configured(), lastPoll }), fromParsed };
 }
@@ -401,4 +421,4 @@ function start({ db, receipt, notifyOwners }) {
   return mail;
 }
 
-module.exports = { buildScorecard, makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
+module.exports = { formatPlacedNotice, buildScorecard, makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
