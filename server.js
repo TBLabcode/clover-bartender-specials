@@ -1117,7 +1117,7 @@ app.post('/inventory/new', requireManagerPermission('inventory'), receiptUploadM
         db.getOpenPlacedOrders(),
         itemIdByName
       );
-      if (orderResult.issues.length && !(req.actor && req.actor.isOwner)) {
+      if (orderResult.issues.length) {
         const alertText = orderCheck.formatOrderCheckAlert(req.actor && req.actor.name, orderResult.issues);
         console.warn(`[inventory] ${alertText.replace(/\n/g, ' | ')}`);
         await sms.notifyOwners(alertText);

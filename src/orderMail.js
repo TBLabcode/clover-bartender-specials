@@ -180,6 +180,44 @@ function buildScorecard(orders, { now = Date.now(), mailbox = false } = {}) {
   return { text: [head, ...(out.length ? out : ['No orders recorded.']), ...tail].join('\n'), problems };
 }
 
+// --- Cutoff reminders -------------------------------------------------------
+// Monday 11 AM and Tuesday 9 AM: text the owners if a usual weekly order has not been
+// recorded yet this week (an order counts once it is entered here or its confirmation
+// email is read). Skip list for weeks a vendor is not ordered, in Render env:
+//   ORDER_REMINDER_SKIP="2026-12-28:Adams beer,Coastal beer;2027-01-04"
+// (the date is that week's Monday; a date alone skips every vendor that week).
+function zonedParts(ms, tz) {
+  const p = {};
+  for (const x of new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms))) p[x.type] = x.value;
+  return { ymd: `${p.year}-${p.month}-${p.day}`, dow: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(p.weekday) + 1, hour: Number(p.hour) };
+}
+function mondayOf(ms, tz) {
+  const z = zonedParts(ms, tz);
+  const [y, m, d] = z.ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d - (z.dow - 1)));
+  return dt.toISOString().slice(0, 10);
+}
+function parseReminderSkip(str) {
+  const out = {};
+  for (const part of String(str || '').split(';').map((x) => x.trim()).filter(Boolean)) {
+    const [date, rest] = part.split(':');
+    out[date.trim()] = rest ? rest.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean) : 'all';
+  }
+  return out;
+}
+// orders: db.getPlacedOrders(). Returns the usual vendors with nothing recorded this week.
+function missingThisWeek(orders, { now = Date.now(), tz = 'America/New_York', skip = {} } = {}) {
+  const monday = mondayOf(now, tz);
+  const sk = skip[monday];
+  if (sk === 'all') return [];
+  return EXPECTED_WEEKLY.filter((e) => !(Array.isArray(sk) && sk.includes(e.label.toLowerCase())))
+    .filter((e) => !(orders || []).some((o) => e.test(o) && o.recordedAt && zonedParts(o.recordedAt, tz).ymd >= monday))
+    .map((e) => e.label);
+}
+function formatReminder(missing, second) {
+  return `Order reminder${second ? ' (second, last one)' : ''}: no ${missing.join(', ')} order has been recorded yet this week. Place it before the vendor's cutoff, or ignore this if it is being skipped this week.`;
+}
+
 function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date.now() } = {}) {
   async function tell(text) {
     console.log(`[orders-mail] ${text.replace(/\n/g, ' | ')}`);
@@ -278,6 +316,18 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
   // ----- the mailbox (IMAP) -----
   const configured = () => !!(process.env.IMAP_HOST && process.env.IMAP_USER && process.env.IMAP_PASS);
   let polling = false; let lastPoll = null;
+  // Mailbox health: when it last read mail successfully, and whether a problem has been texted.
+  const startedAt = now();
+  const health = { lastOkAt: null, failingSince: null, alertedAt: null, lastError: '' };
+  async function recordPollOk() {
+    health.lastOkAt = now();
+    if (health.alertedAt) await tell('Orders mailbox is working again. Confirmations are being read and checked.');
+    health.failingSince = null; health.alertedAt = null; health.lastError = '';
+  }
+  function recordPollFail(err) {
+    if (!health.failingSince) health.failingSince = now();
+    health.lastError = String(err || '').slice(0, 120);
+  }
 
   function fromParsed(m) {
     // Only the verdict Gmail itself wrote counts; a sender can fake any other header.
@@ -328,9 +378,11 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
       console.error('[orders-mail] poll failed:', err.message);
       try { await client.close(); } catch (e) { /* ignore */ }
       polling = false; lastPoll = { at: now(), error: err.message };
+      recordPollFail(err.message);
       return { ok: false, error: err.message };
     }
     polling = false; lastPoll = { at: now(), count: results.length };
+    await recordPollOk();
     return { ok: true, results };
   }
 
@@ -363,6 +415,31 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
     return raised;
   }
 
+  // Every 15 minutes. If the mailbox has not been read for an hour, text the owners once
+  // (again after a day if it is still down). Without this, a revoked app password would
+  // silently stop all confirmation checking.
+  async function checkMailHealth({ staleMinutes = Number(process.env.MAIL_STALE_MINUTES) || 60 } = {}) {
+    if (!configured()) return null;
+    const last = health.lastOkAt || startedAt;
+    if (now() - last < staleMinutes * 6e4) return null;
+    if (health.alertedAt && now() - health.alertedAt < 864e5) return null;
+    health.alertedAt = now();
+    const mins = Math.round((now() - last) / 6e4);
+    const why = health.lastError ? ` The last error was: ${health.lastError}.` : '';
+    const text = `Orders mailbox problem: the app has not been able to read the orders inbox for ${mins >= 120 ? Math.round(mins / 60) + ' hours' : mins + ' minutes'}.${why} Order confirmations are NOT being checked until this is fixed (the Gmail app password may have been revoked or changed).`;
+    await tell(text);
+    return text;
+  }
+
+  // Monday 11 AM / Tuesday 9 AM: remind the owners of weekly orders not yet recorded.
+  async function checkWeeklyOrders({ second = false, tz = process.env.APP_TIMEZONE || 'America/New_York' } = {}) {
+    const missing = missingThisWeek(db.getPlacedOrders(), { now: now(), tz, skip: parseReminderSkip(process.env.ORDER_REMINDER_SKIP) });
+    if (!missing.length) return null;
+    const text = formatReminder(missing, second);
+    await tell(text);
+    return text;
+  }
+
   // Builds (and optionally texts) the weekly scorecard.
   function scorecard() { return buildScorecard(db.getPlacedOrders(), { now: now(), mailbox: configured() }); }
   async function sendScorecard() {
@@ -373,7 +450,7 @@ function makeOrderMail({ db, extractLines, notifyOwners = null, now = () => Date
     return sc;
   }
 
-  return { processMessage, pollOnce, checkOrders, scorecard, sendScorecard, configured, status: () => ({ configured: configured(), lastPoll }), fromParsed };
+  return { processMessage, pollOnce, checkOrders, checkMailHealth, checkWeeklyOrders, health, recordPollOk, recordPollFail, scorecard, sendScorecard, configured, status: () => ({ configured: configured(), lastPoll }), fromParsed };
 }
 
 // The default reader: pasted text first, a PDF or photo attachment as the fallback.
@@ -414,6 +491,15 @@ function start({ db, receipt, notifyOwners }) {
   cron.schedule('5 * * * *', () => {
     mail.checkOrders().catch((err) => console.error('[orders-mail] order check error:', err.message));
   }, { timezone: tz });
+  cron.schedule('*/15 * * * *', () => {
+    mail.checkMailHealth().catch((err) => console.error('[orders-mail] health check error:', err.message));
+  }, { timezone: tz });
+  cron.schedule('0 11 * * 1', () => {
+    mail.checkWeeklyOrders().catch((err) => console.error('[orders-mail] reminder error:', err.message));
+  }, { timezone: tz });
+  cron.schedule('0 9 * * 2', () => {
+    mail.checkWeeklyOrders({ second: true }).catch((err) => console.error('[orders-mail] reminder error:', err.message));
+  }, { timezone: tz });
   // Monday 8 AM: one weekly accountability text to the owners (ORDER_SCORECARD_CRON to change).
   cron.schedule(process.env.ORDER_SCORECARD_CRON || '0 8 * * 1', () => {
     mail.sendScorecard().catch((err) => console.error('[orders-mail] scorecard error:', err.message));
@@ -421,4 +507,4 @@ function start({ db, receipt, notifyOwners }) {
   return mail;
 }
 
-module.exports = { formatPlacedNotice, buildScorecard, makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
+module.exports = { missingThisWeek, parseReminderSkip, formatReminder, mondayOf, formatPlacedNotice, buildScorecard, makeOrderMail, makeExtractor, start, compareEnteredToConfirmed, describeIssue, formatConfirmationAlert, htmlToText, lineScore };
