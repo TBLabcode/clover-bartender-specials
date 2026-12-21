@@ -10,6 +10,33 @@ const DRY_RUN = process.env.RECEIPT_DRY_RUN === 'true';
 // model is overridable via RECEIPT_MODEL on Render without a code change.
 const RECEIPT_MODEL = process.env.RECEIPT_MODEL || 'claude-sonnet-5';
 
+// Distributor shorthand that the reader must expand every time, whatever the AI
+// model decides on a given day. Added 12/21 after "LIT" (Adams' code for Miller
+// Lite) stopped being recognized once the model changed. A code is only expanded
+// when the reader left the line unexpanded, and "LIT" is skipped when it sits
+// after a number ("1 LIT" is a liter) or the bottle is 700 ml or larger.
+const SHORTHAND = [
+  { re: /(?<!\d\s?)\bLIT\b/i, full: 'Miller Lite', beerOnly: true },
+  { re: /\bMHL\b/i, full: 'Miller High Life' },
+  { re: /\bMGD\b/i, full: 'Miller Genuine Draft' },
+  { re: /\bBL\b/i, full: 'Bud Light', beerOnly: true },
+  { re: /\bPBR\b/i, full: 'Pabst Blue Ribbon' },
+  { re: /\bNAT(?:TY| LT)\b/i, full: 'Natural Light' },
+];
+
+function expandShorthand(line) {
+  const printed = String((line && line.name) || '');
+  const shown = String((line && line.displayName) || printed);
+  const big = Number(line && line.sizeMl) >= 700;
+  for (const s of SHORTHAND) {
+    if (s.beerOnly && big) continue;
+    if (s.re.test(printed) && !shown.toLowerCase().includes(s.full.toLowerCase())) {
+      return { ...line, displayName: s.full };
+    }
+  }
+  return line;
+}
+
 const MOCK_LINES = [
   { name: 'GREY GOOSE 750', displayName: 'Grey Goose', code: 'GG750', sizeMl: 750, caseCount: null, unitsPerCase: null, count: 6, lineTotal: 189.0 },
   { name: 'COORS LT 24PK CAN', displayName: 'Coors Light', code: '', sizeMl: null, rawSize: '24-pack cans', caseCount: 1, unitsPerCase: 24, count: 24, lineTotal: 21.41 },
@@ -86,7 +113,7 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
                 'often use heavy abbreviations — for liquor: "F/C" = Finest Call, "VDKA" = Vodka, "RTU" = ' +
                 'Ready to Use, "LS" = Long Sleeve/Slim can; for beer: "MHL" = Miller High Life (NOT ' +
                 'Michelob), "MGD" = Miller Genuine Draft, "BL" = Bud Light, "PBR" = Pabst Blue Ribbon, ' +
-                '"NATTY"/"NAT LT" = Natural Light. Use your knowledge of common liquor/beer brands and ' +
+                '"NATTY"/"NAT LT" = Natural Light, "LIT" = Miller Lite (Adams). Use your knowledge of common liquor/beer brands and ' +
                 'distributor shorthand to recognize the actual product, don\'t just transcribe letters — ' +
                 'but a short 2-4 letter code can look like several different brands, so only expand it ' +
                 'when you\'re genuinely confident which brand it is, not your first guess at a plausible ' +
@@ -147,7 +174,7 @@ async function extractReceiptLines(imageBuffer, mimeType, opts = {}) {
   const text = (response.data.content || []).map((b) => b.text || '').join('');
   const jsonMatch = text.match(/\[[\s\S]*\]/);
   if (!jsonMatch) throw new Error('Could not find a JSON line-item list in the extraction response');
-  return JSON.parse(jsonMatch[0]);
+  return JSON.parse(jsonMatch[0]).map(expandShorthand);
 }
 
-module.exports = { extractReceiptLines };
+module.exports = { extractReceiptLines, expandShorthand };
