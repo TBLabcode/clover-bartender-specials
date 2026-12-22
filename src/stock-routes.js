@@ -99,7 +99,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 // ---------- mount ----------
 
 function mount(app, deps) {
-  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null, listOwners = () => [], recipes = null } = deps;
+  const { ledger, requireManagerPermission, actorNavHtml, actorSubtitleHtml, receipt, prepareReceiptImage, idle, idleDays = 90, notifyOwners, venueName = '', inbox = null, listOwners = () => [], recipes = null, toastSales = null } = deps;
   const orders = deps.orders || makeOrders(ledger, { venueName });
   const inv = requireManagerPermission('inventory');
   const aud = requireManagerPermission('audit');
@@ -126,7 +126,7 @@ function mount(app, deps) {
 <h1>${esc(title)}</h1>
 <p class="subtitle">${actorSubtitleHtml(req.actor, 'stock')}</p>
 <div class="stock-nav">
-  ${link('/stock', 'Stock', 'stock')}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/recipes', `Recipes${recipes && recipes.pendingCount() ? ` (${recipes.pendingCount()})` : ''}`, 'recipes')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
+  ${link('/stock', 'Stock', 'stock')}${link('/stock/sold', 'What sold', 'sold', !!toastSales)}${link('/stock/products', 'Products', 'products')}${link('/stock/receive', 'Receive invoice', 'receive')}${link('/stock/recipes', `Recipes${recipes && recipes.pendingCount() ? ` (${recipes.pendingCount()})` : ''}`, 'recipes')}${link('/stock/sales', 'Sales import', 'sales')}${link('/stock/orders', 'Orders', 'orders')}${link('/stock/vendors', 'Vendors', 'vendors')}${inbox ? link('/stock/inbox', `Inbox${inbox.countNeedingAttention() ? ` (${inbox.countNeedingAttention()})` : ''}`, 'inbox') : ''}${link('/stock/claims', 'Claims', 'claims')}${link('/stock/idle', 'Idle items', 'idle')}${link('/stock/golive', 'Go live', 'golive')}${link('/stock/invoices', 'Invoices', 'invoices')}${link('/stock/count', 'Count / Audit', 'count', can(req, 'audit'))}
 </div>
 ${body}
 ${actorNavHtml(req.actor)}
@@ -630,6 +630,46 @@ ${actorNavHtml(req.actor)}
     try { const n = ledger.undoSalesImport(Number(req.params.id), { user: req.actor.name }); bounce(res, '/stock/sales', 'ok', `Undone. Put back ${n} stock adjustments.`); }
     catch (err) { bounce(res, '/stock/sales', 'error', err.message); }
   });
+
+  // ----- What sold (pulled from Toast) -----
+  if (toastSales) {
+    app.get('/stock/sold', inv, (req, res) => {
+      const days = [1, 7, 30].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
+      const s = toastSales.summary(days);
+      const linked = new Map(ledger.listPosItems().map((m) => [m.toast_item_name.toLowerCase(), m]));
+      const ignored = new Set(ledger.listIgnored().map((n) => n.toLowerCase()));
+      const recipeIds = new Set(ledger.listRecipes().map((r) => r.id));
+      const source = (name) => {
+        const m = linked.get(name.toLowerCase());
+        if (ignored.has(name.toLowerCase())) return '<span class="muted">ignored</span>';
+        if (!m) return '<span class="neg">not linked</span>';
+        if (recipeIds.has(m.id)) return 'recipe';
+        const p = ledger.getProduct(m.product_id);
+        return esc(p ? p.name : '');
+      };
+      const num = (q) => Math.round(q * 100) / 100;
+      const tabs = [[1, 'Last day'], [7, '7 days'], [30, '30 days']]
+        .map(([n, label]) => `<a href="/stock/sold?days=${n}" style="margin-right:12px;${n === days ? 'font-weight:700' : ''}">${label}</a>`).join('');
+      const items = s.items.map((i) => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.qty)}</td><td class="hide-sm">${source(i.name)}</td></tr>`).join('');
+      const addons = s.addons.map((i) => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.qty)}</td></tr>`).join('');
+      page(req, res, 'What sold', `
+        ${banner(req)}
+        <p>${tabs}</p>
+        <p class="subtitle">${esc(s.from)} to ${esc(s.through)} · ${num(s.items.reduce((t, i) => t + i.qty, 0))} items on ${s.orders} orders${s.daysPulled < days ? ` · only ${s.daysPulled} of ${days} days pulled so far` : ''}.
+        ${s.pulledAt ? `Last pulled ${esc(new Date(s.pulledAt).toLocaleString('en-US', { timeZone: 'America/New_York' }))}.` : ''}
+        ${toastSales.toStock ? 'Sales come off stock each morning.' : 'Viewing only: these sales are not taken off stock.'}</p>
+        <form method="POST" action="/stock/sold/pull" class="row-form"><button type="submit" class="secondary-btn">Pull from Toast now</button></form>
+        ${items ? `<table class="stock"><tr><th>Item</th><th class="num">Sold</th><th class="hide-sm">Comes from</th></tr>${items}</table>` : '<p class="subtitle">Nothing pulled for these days yet.</p>'}
+        ${addons ? `<h3>Add-ons</h3><p class="subtitle">Mixers and backs rung on a drink. They are not taken off stock.</p><table class="stock"><tr><th>Add-on</th><th class="num">Sold</th></tr>${addons}</table>` : ''}`,
+      { current: 'sold' });
+    });
+    app.post('/stock/sold/pull', inv, async (req, res) => {
+      try {
+        const r = await toastSales.run();
+        bounce(res, '/stock/sold', 'ok', `Pulled sales through ${r.through}.${r.applied.length ? ` Took ${r.applied.length} day(s) off stock.` : ''}${r.skipped ? ` ${r.skipped}` : ''}`);
+      } catch (err) { bounce(res, '/stock/sold', 'error', err.message); }
+    });
+  }
 
   // ----- Vendors -----
   const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];

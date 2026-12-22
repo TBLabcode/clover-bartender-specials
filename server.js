@@ -3138,6 +3138,7 @@ function startCoverageEscalation() {
 
 const IDLE_DAYS = Number(process.env.IDLE_DAYS) || 90;
 let runIdleCheck = null;
+let toastSales = null;
 if (LEDGER_ENABLED) {
   const stockLedger = require('./src/ledger').open();
   stockIdle = require('./src/idle').makeIdle(stockLedger);
@@ -3147,10 +3148,12 @@ if (LEDGER_ENABLED) {
     notifyOwners: notifyStockOwners, venueName: VENUE_NAME,
     baseUrl: process.env.PUBLIC_BASE_URL || '', dataDir: require('path').dirname(process.env.INVENTORY_DB_PATH || require('path').join(__dirname, 'data', 'inventory.sqlite')),
   });
+  const feed = require('./src/toast-sales').makeToastSales(stockLedger);
+  if (feed.configured()) toastSales = feed;
   stockRecipes = require('./src/recipes').makeRecipes(stockLedger, { venueName: VENUE_NAME });
   require('./src/recipes').mountBartender(app, { ledger: stockLedger, recipes: stockRecipes, requireBartenderAuth, requireCurrentConsent, notifyOwners: notifyStockOwners, venueName: VENUE_NAME });
   require('./src/stock-routes').mount(app, {
-    recipes: stockRecipes,
+    recipes: stockRecipes, toastSales,
     ledger: stockLedger, idle: stockIdle, idleDays: IDLE_DAYS, orders: stockOrders, inbox: stockInbox,
     notifyOwners: notifyStockOwners, notifyAllOwners: (text) => sms.notifyOwnersShift(text),
     listOwners: () => db.getOwners().map((o) => ({ id: o.id, name: o.name })),
@@ -3170,6 +3173,22 @@ function startIdleChecks() {
     runIdleCheck().then((out) => console.log('[idle]', out.message)).catch((err) => console.error('Idle check failed:', err.message));
   }, { timezone: tz });
   console.log(`Idle-item check scheduled for Mondays 10:00 (${tz}).`);
+}
+
+// Toast sales: pull yesterday each morning, after the bar's business day closes.
+function startToastSales() {
+  if (!toastSales) return;
+  const cron = require('node-cron');
+  const tz = process.env.APP_TIMEZONE || 'America/New_York';
+  const pull = (scheduled) => toastSales.run()
+    .then((r) => console.log(`[toast] sales through ${r.through}; ${r.applied.length} day(s) taken off stock.${r.skipped ? ` ${r.skipped}` : ''}`))
+    .catch((err) => {
+      console.error('[toast]', err.message);
+      if (scheduled) notifyStockOwners(`Last night's Toast sales did not come in, so inventory is behind. ${err.message}`.slice(0, 300)).catch((e) => console.error('[toast] could not text owners:', e.message));
+    });
+  cron.schedule('30 6 * * *', () => pull(true), { timezone: tz });
+  if (toastSales.needsCatchUp()) setTimeout(() => pull(false), 20000).unref();
+  console.log(`Toast sales are pulled daily at 6:30 (${tz}); taking them off stock is ${toastSales.toStock ? 'ON' : 'OFF'}.`);
 }
 
 // The orders mailbox: read new vendor confirmations every few minutes, and once an
@@ -3230,5 +3249,6 @@ app.listen(PORT, () => {
   startCoverageEscalation();
   startIdleChecks();
   startOrderMailbox();
+  startToastSales();
   startShiftHistory();
 });
