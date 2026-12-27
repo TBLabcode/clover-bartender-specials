@@ -1,0 +1,496 @@
+{
+ "cushionPct": 10,
+ "hotPct": 15,
+ "defaultPoursPerBottle": 17,
+ "poursPerBottle": {
+  "Lunazul Blanco": 22,
+  "Grey Goose": 22,
+  "Crown Royal": 22,
+  "Tito's": 22
+ },
+ "excludeWeeks": {
+  "2026-11-23": "Thanksgiving week",
+  "2026-11-30": "big event week",
+  "2026-12-07": "unusually slow week",
+  "2026-12-21": "closed Christmas Day"
+ },
+ "firstWeek": "2026-09-21",
+ "skipNames": [
+  "Jack Daniels Fire",
+  "Milagro Blanco",
+  "Milagro Reposado",
+  "Milagro Silver",
+  "Screwball",
+  "Skrewball",
+  "Pinnacle Grape",
+  "Cinnamon Rumple"
+ ],
+ "liquorNames": [
+  "Deep Eddy Peach",
+  "Deep Eddy Espresso",
+  "Casamigos Repo",
+  "1792 Single Barrel",
+  "Sailor Jerry",
+  "Codigo Anejo",
+  "Tequila Ocho Plata",
+  "Baker’s 7yr",
+  "Old Forester Statesman",
+  "King of Kentucky 12yr Batch 1",
+  "Cinnamon Rumple",
+  "Arrow Amaretto",
+  "Saint Brendan’s"
+ ],
+ "beerNames": [
+  "Liquid Death",
+  "Busch Light"
+ ],
+ "ignoreNames": [
+  "Gift card",
+  "Tip",
+  "Long Island",
+  "Levitate THC",
+  "Goslings Ginder Beer"
+ ],
+ "items": {
+  "Ultra": {
+   "vendor": "Adams Beverages - Leland",
+   "code": "306",
+   "units": 24,
+   "pack": "24-pack 12oz cans"
+  },
+  "Bud Light": {
+   "vendor": "Adams Beverages - Leland",
+   "code": "192",
+   "units": 18,
+   "pack": "18-pack 12oz cans"
+  },
+  "Stella Artois": {
+   "vendor": "Adams Beverages - Leland",
+   "code": "2801",
+   "units": 24,
+   "pack": "Stella Artois 24/11.2 Bottle"
+  },
+  "Wicked Weed Pernicious": {
+   "vendor": "Adams Beverages - Leland",
+   "code": "7675",
+   "units": 24,
+   "pack": "Wicked Weed Pernicious 2/12/12 Can"
+  },
+  "Coors Light": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "13142",
+   "units": 18,
+   "pack": "18-pack 12oz cans"
+  },
+  "Miller Lite": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "5780",
+   "units": 24,
+   "pack": "3/8 16oz cans"
+  },
+  "Miller High Life": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "126",
+   "units": 18,
+   "pack": "18-pack 12oz bottles"
+  },
+  "PBR (Pabst Blue Ribbon)": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "18106",
+   "units": 24,
+   "pack": "24-pack 12oz cans"
+  },
+  "White Claw Black Cherry": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "27559",
+   "units": 24,
+   "pack": "White Claw Seltzer Black Cherry 2/12 12oz Can"
+  },
+  "White Claw Mango": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "27562",
+   "units": 24,
+   "pack": "White Claw Seltzer Mango 2/12 12oz Can"
+  },
+  "Modelo Especial": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "10807",
+   "units": 24,
+   "pack": "Modelo Esp 24/12 Lse Can"
+  },
+  "Corona": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "10240",
+   "units": 18,
+   "pack": "18-pack 12oz bottles"
+  },
+  "Pacifico": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "11028",
+   "units": 24,
+   "pack": "Pacifico 2/12 12oz Bottle"
+  },
+  "Dos Equis Amber": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "25728",
+   "units": 24,
+   "pack": "Dos Equis Ambar 2/12 12oz Bottle"
+  },
+  "Yuengling": {
+   "vendor": "Coastal Beverage of Wilmington",
+   "code": "8906",
+   "units": 24,
+   "pack": "Yuengling Lager 24/12 Lse Can"
+  },
+  "Aristrocrat Vodka": {
+   "vendor": "ABC",
+   "code": "43310",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Aristrocrat Rum": {
+   "vendor": "ABC",
+   "code": "48415",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Aristrocrat Tequlia": {
+   "vendor": "ABC",
+   "code": "64724",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Aristrocrat Gin": {
+   "vendor": "ABC",
+   "code": "40430",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Tito's": {
+   "vendor": "ABC",
+   "code": "44241",
+   "units": 22,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Fireball": {
+   "vendor": "ABC",
+   "code": "63880",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Lunazul Blanco": {
+   "vendor": "ABC",
+   "code": "65050",
+   "units": 22,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Lunazul Reposado": {
+   "vendor": "ABC",
+   "code": "65419",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Jameson": {
+   "vendor": "ABC",
+   "code": "40122",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Jameson Orange": {
+   "vendor": "ABC",
+   "code": "40060",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Smirnoff Raspberry": {
+   "vendor": "ABC",
+   "code": "44139",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Smirnoff Cherry": {
+   "vendor": "ABC",
+   "code": "44183",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Smirnoff Orange": {
+   "vendor": "ABC",
+   "code": "44143",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Henry Mckenna": {
+   "vendor": "ABC",
+   "code": "23882",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Makers Mark": {
+   "vendor": "ABC",
+   "code": "24275",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Woodford Reserve": {
+   "vendor": "ABC",
+   "code": "27127",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Seagrams 7": {
+   "vendor": "ABC",
+   "code": "30498",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Jim Beam": {
+   "vendor": "ABC",
+   "code": "24100",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Jack Daniels": {
+   "vendor": "ABC",
+   "code": "32479",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Crown Royal": {
+   "vendor": "ABC",
+   "code": "37885",
+   "units": 22,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Crown Royal Apple": {
+   "vendor": "ABC",
+   "code": "37890",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Crown Royal Peach": {
+   "vendor": "ABC",
+   "code": "37900",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Tullamore Dew": {
+   "vendor": "ABC",
+   "code": "40115",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Captain Morgan": {
+   "vendor": "ABC",
+   "code": "49232",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Cruzan Black Cherry": {
+   "vendor": "ABC",
+   "code": "48494",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Bumbu": {
+   "vendor": "ABC",
+   "code": "47195",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Malibu": {
+   "vendor": "ABC",
+   "code": "49316",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Rumplemintz": {
+   "vendor": "ABC",
+   "code": "63718",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Jager": {
+   "vendor": "ABC",
+   "code": "62994",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Chica Chida": {
+   "vendor": "ABC",
+   "code": "64510",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Casa Noble Blanco": {
+   "vendor": "ABC",
+   "code": "64736",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Casamigos Blanco": {
+   "vendor": "ABC",
+   "code": "64758",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Espolon Blanco": {
+   "vendor": "ABC",
+   "code": "65165",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Mi Campo Reposoda": {
+   "vendor": "ABC",
+   "code": "64972",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Deep Eddy's Lemon": {
+   "vendor": "ABC",
+   "code": "44317",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Deep Eddy's Lime": {
+   "vendor": "ABC",
+   "code": "44329",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Deep Eddy's Grapefruit": {
+   "vendor": "ABC",
+   "code": "44315",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Skyy Vodka Pineapple": {
+   "vendor": "ABC",
+   "code": "44092",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Ketel One": {
+   "vendor": "ABC",
+   "code": "46860",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Absolut": {
+   "vendor": "ABC",
+   "code": "46531",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Grey Goose": {
+   "vendor": "ABC",
+   "code": "46839",
+   "units": 22,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Pinnacle Grape": {
+   "vendor": "ABC",
+   "code": "70108",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Pinnacle Tropical Punch": {
+   "vendor": "ABC",
+   "code": "46980",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Reyka": {
+   "vendor": "ABC",
+   "code": "47004",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Hendrick’s Gin": {
+   "vendor": "ABC",
+   "code": "42977",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Sunny D": {
+   "vendor": "ABC",
+   "code": "52183",
+   "units": 4,
+   "pack": "4-pack",
+   "liquor": true
+  },
+  "High Noon Seltzer": {
+   "vendor": "ABC",
+   "code": "51873",
+   "units": 24,
+   "pack": "24 cans of ONE flavor; pick flavors",
+   "liquor": true
+  },
+  "Sun Cruisers Tea": {
+   "vendor": "ABC",
+   "code": "17766",
+   "units": 24,
+   "pack": "24 cans",
+   "liquor": true
+  },
+  "Tanqueray": {
+   "vendor": "ABC",
+   "code": "43013",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  },
+  "Cinnamon Rumple": {
+   "vendor": "ABC",
+   "code": "63717",
+   "units": 17,
+   "pack": "bottle",
+   "liquor": true
+  }
+ }
+}

@@ -287,7 +287,52 @@ async function addToItemStock(itemId, quantityToAdd) {
   return res.data.quantity;
 }
 
+// Every item with its categories and current stock, for the order report. Pages
+// past Clover's per-request limit (getItems above stops at 300). Read-only.
+async function getItemsForOrdering() {
+  if (DRY_RUN) return [];
+  const items = [];
+  for (let offset = 0; ; offset += 500) {
+    const res = await client.get(`/v3/merchants/${merchantId}/items`, { params: { limit: 500, offset, expand: 'categories,itemStock', filter: 'deleted=false' } });
+    const page = res.data.elements || [];
+    for (const i of page) {
+      items.push({
+        id: i.id,
+        name: i.name,
+        categories: ((i.categories && i.categories.elements) || []).map((c) => c.name),
+        stock: (i.itemStock && (i.itemStock.quantity == null ? i.itemStock.stockCount : i.itemStock.quantity)) || 0,
+      });
+    }
+    if (page.length < 500) return items;
+  }
+}
+
+// Calls onSale(itemId, soldAtMs) for every line sold in a time range, one page
+// at a time so months of sales never sit in memory together. Read-only, and
+// skips the per-order discount lookups getOrdersBetween makes.
+async function eachSaleBetween(startMs, endMs, onSale) {
+  if (DRY_RUN) return;
+  for (let offset = 0; ; offset += 500) {
+    const params = new URLSearchParams();
+    params.append('filter', `clientCreatedTime>=${startMs}`);
+    params.append('filter', `clientCreatedTime<${endMs}`);
+    params.append('expand', 'lineItems');
+    params.append('limit', 500);
+    params.append('offset', offset);
+    const res = await getWithRetry(`/v3/merchants/${merchantId}/orders?${params}`);
+    const page = res.data.elements || [];
+    for (const o of page) {
+      for (const li of (o.lineItems && o.lineItems.elements) || []) {
+        if (li.item && !li.refunded && !li.exchanged) onSale(li.item.id, o.clientCreatedTime);
+      }
+    }
+    if (page.length < 500) return;
+  }
+}
+
 module.exports = {
+  getItemsForOrdering,
+  eachSaleBetween,
   getItems,
   getItem,
   createItem,

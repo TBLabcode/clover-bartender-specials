@@ -24,6 +24,7 @@ const receipt = require('./src/receipt');
 const { findInvoiceChanges, formatInvoiceAlert } = require('./src/invoiceCheck');
 const orderCheck = require('./src/orderCheck');
 const { prepareReceiptImage, prepareInstagramImage } = require('./src/image');
+const { createStore: createOrderStore, registerOrderReport } = require('./src/orderReportPage');
 
 // Standard 1.5oz pour: a 750ml bottle yields ~17 drinks, a 1L bottle ~22,
 // a 700ml bottle (e.g. Siete Leguas) ~16.
@@ -295,6 +296,7 @@ function dollarsToCents(dollarsStr) {
 // need a full-width button.
 const OWNER_NAV_LINKS = [
   { key: 'inventory', href: '/inventory/new', label: 'Inventory' },
+  { key: 'orders', href: '/admin/orders', label: 'Order Report' },
   { key: 'bartenders', href: '/admin/bartenders', label: 'Add/Delete Bartenders' },
   { key: 'schedule', href: '/admin/schedule', label: 'Change Bartender Schedule' },
   { key: 'calendar', href: '/admin/calendar', label: "Who's Working When" },
@@ -1939,6 +1941,16 @@ const DAY_LABELS = {
   monday: 'Monday', tuesday: 'Tuesday', wednesday: 'Wednesday', thursday: 'Thursday',
   friday: 'Friday', saturday: 'Saturday', sunday: 'Sunday',
 };
+
+// --- GET /admin/orders — what to order (owners only, reads Clover, changes nothing) ---
+registerOrderReport(app, {
+  requireAuth: requireOwnerAuth,
+  nav: ownerNavHtml,
+  escapeHtml,
+  getOrders: db.getPlacedOrders,
+  store: createOrderStore({ clover, file: path.join(__dirname, 'data', 'order-sales.json') }),
+  cfg: require('./src/order-config.json'),
+});
 
 // --- GET /admin/schedule — owner sets the recurring weekly roster ---
 app.get('/admin/schedule', requireManagerPermission('schedule'), (req, res) => {
