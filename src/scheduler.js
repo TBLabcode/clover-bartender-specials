@@ -54,7 +54,7 @@ async function revertExpiredSpecials() {
 
   db.clearActiveSpecials();
 
-  await sms.notifyApprovers(
+  await sms.notifyReports(
     `Specials reverted for the day:\n${results.join('\n')}`
   );
 
@@ -272,7 +272,7 @@ async function sendDailyReport() {
     payoutsLine = 'Payouts: unavailable';
   }
 
-  await sms.notifyApprovers(
+  await sms.notifyReports(
     `Sales report for ${dateLabel}:\n` +
     `Net sales: ${formatMoney(netSales)}\n` +
     `Day net sales: ${formatMoney(dayNet)}\n` +

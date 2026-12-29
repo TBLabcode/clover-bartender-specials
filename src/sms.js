@@ -19,6 +19,13 @@ const approverNumbers = (process.env.APPROVER_PHONE_NUMBERS || '')
   .map((n) => n.trim())
   .filter(Boolean);
 
+// Numbers that get the bartender special request texts (the request and its
+// approved / denied / expired follow-up) and no other text from the app.
+const last10 = (number) => String(number).replace(/\D/g, '').slice(-10);
+const specialsOnly = new Set((process.env.SPECIALS_ONLY_PHONE_NUMBERS || '').split(',').map(last10).filter(Boolean));
+const getsEveryText = (number) => !specialsOnly.has(last10(number));
+const ownerTextNumbers = () => db.getOwners().map((o) => `+1${o.phone}`).filter(getsEveryText);
+
 // Send one text to a single number. Defaults to the specials-approval
 // Messaging Service/number; pass TWILIO_SHIFT_MESSAGING_SERVICE_SID to
 // send from the separate shift-coverage number instead — these are two
@@ -40,6 +47,7 @@ async function sendText(toNumber, body, messagingServiceSid = process.env.TWILIO
 // Send one text from the shift-coverage number (a separate A2P campaign
 // from the specials-approval flow above — see TWILIO_SHIFT_MESSAGING_SERVICE_SID).
 async function sendShiftText(toNumber, body) {
+  if (!getsEveryText(toNumber)) return { sid: 'SKIPPED', to: toNumber, body };
   return sendText(toNumber, body, process.env.TWILIO_SHIFT_MESSAGING_SERVICE_SID);
 }
 
@@ -60,12 +68,29 @@ async function notifyApprovers(body) {
   return results;
 }
 
+// Approver texts that are not about a special request (sales report, reverted
+// specials, social post alert) skip the specials-only numbers.
+async function notifyReports(body) {
+  const numbers = approverNumbers.filter(getsEveryText);
+  const results = await Promise.allSettled(numbers.map((num) => sendText(num, body)));
+
+  const failures = results.filter((r) => r.status === 'rejected');
+  if (failures.length > 0) {
+    failures.forEach((f) => console.error('Failed to text an approver:', f.reason.message));
+  }
+  if (failures.length === results.length && results.length > 0) {
+    throw new Error(`Failed to notify any approver: ${failures[0].reason.message}`);
+  }
+
+  return results;
+}
+
 // Send the same text to every registered owner (db.getOwners()), not the
 // fixed APPROVER_PHONE_NUMBERS list — used for alerts owners specifically
 // need to see, like a failed revert. Owner phone numbers are stored as
 // plain 10-digit US numbers, so E.164-format them here before sending.
 async function notifyOwners(body) {
-  const ownerNumbers = db.getOwners().map((o) => `+1${o.phone}`);
+  const ownerNumbers = ownerTextNumbers();
   const results = await Promise.allSettled(ownerNumbers.map((num) => sendText(num, body)));
 
   const failures = results.filter((r) => r.status === 'rejected');
@@ -81,7 +106,7 @@ async function notifyOwners(body) {
 // final confirmation once approved. Distinct from notifyOwners, which sends
 // from the specials-approval number for a different message type.
 async function notifyOwnersShift(body) {
-  const ownerNumbers = db.getOwners().map((o) => `+1${o.phone}`);
+  const ownerNumbers = ownerTextNumbers();
   const results = await Promise.allSettled(ownerNumbers.map((num) => sendShiftText(num, body)));
 
   const failures = results.filter((r) => r.status === 'rejected');
@@ -116,6 +141,7 @@ module.exports = {
   sendText,
   sendShiftText,
   notifyApprovers,
+  notifyReports,
   notifyOwners,
   notifyOwnersShift,
   notifyBartendersShift,

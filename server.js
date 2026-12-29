@@ -2550,7 +2550,7 @@ app.listen(PORT, () => {
     },
     ownerPhones: () => sms.approverNumbers,
     sendStaff: (phone, text) => sms.sendShiftText(`+1${phone}`, text),
-    notifyOwners: (text) => sms.notifyApprovers(text),
+    notifyOwners: (text) => sms.notifyReports(text),
     ownerLabel: 'Last Resort: ',
     // Shift texts add SMS_BRAND_NAME themselves when it is set.
     staffLabel: process.env.SMS_BRAND_NAME ? '' : 'Last Resort: ',
