@@ -2937,7 +2937,7 @@ app.post('/sms/incoming', verifyTwilioRequest, async (req, res) => {
 // A fill-in's sign-in link goes as its own text, so that if a carrier blocks
 // the link, the shift confirmation still arrives.
 function fillInSignInText(url) {
-  return `On the day of your shift, sign in to make a social post: ${url} (use your phone number and passcode).`;
+  return `On the day of your shift, please sign in and make a social media post before opening: ${url} (use your phone number and passcode).`;
 }
 
 // Makes a claimed coverage request final: records who's covering this one
