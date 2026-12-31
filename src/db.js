@@ -221,6 +221,8 @@ function setBartenderManagerPermissions(id, permissions) {
 // isManager-boolean version of this feature (before per-permission control
 // existed) only ever got inventory access, so treat that record the same way.
 function bartenderManagerPermissions(bartender) {
+  // Fill-ins only make social posts, whatever was granted before.
+  if (bartender.fillIn) return Object.fromEntries(MANAGER_PERMISSION_KEYS.map((key) => [key, false]));
   if (bartender.managerPermissions) return bartender.managerPermissions;
   if (bartender.isManager) return { inventory: true, bartenders: false, schedule: false, audit: false };
   return { inventory: false, bartenders: false, schedule: false, audit: false };

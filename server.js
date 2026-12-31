@@ -397,8 +397,27 @@ function requireBartenderAuth(req, res, next) {
     return res.redirect('/login');
   }
 
+  if (bartender.fillIn && !FILL_IN_PATHS.includes(req.path)) return res.redirect('/menu');
+
   req.bartender = bartender;
   next();
+}
+
+// Fill-ins can only make social posts, and only on the day of a shift.
+const FILL_IN_PATHS = ['/menu', '/consent', '/social/new'];
+const SHIFT_DAY_ENDS_HOUR = 9;
+
+// Is this person on the schedule (rostered, or picked up) for the bar day in
+// progress? A shift that runs past midnight still counts until 9 AM.
+function worksShiftToday(bartenderId, now = new Date()) {
+  const day = new Date(now.getTime() - SHIFT_DAY_ENDS_HOUR * 60 * 60 * 1000);
+  const slots = resolveDaySlots(day, loadRoster(), db.getScheduleOverrides(), new Map());
+  return Object.values(slots).some((slot) => slot && slot.id === bartenderId);
+}
+
+function requireShiftDayIfFillIn(req, res, next) {
+  if (!req.bartender.fillIn || worksShiftToday(req.bartender.id)) return next();
+  res.redirect('/menu');
 }
 
 // Gates access behind /consent for any bartender who hasn't re-accepted
@@ -586,6 +605,8 @@ app.use(['/specials', '/inventory'], (req, res, next) => {
 // --- GET /menu — bartender picks what to do ---
 app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
   const perms = db.bartenderManagerPermissions(req.bartender);
+  const { fillIn } = req.bartender;
+  const canPost = !fillIn || worksShiftToday(req.bartender.id);
   res.send(`
     <!DOCTYPE html>
     <html>
@@ -601,12 +622,12 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         <p class="subtitle">
           Signed in as ${req.bartender.name} · <a href="/logout">not you?</a>
         </p>
-        ${SPECIALS_ENABLED ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
-        <a href="/social/new" class="menu-link">Make a Social Post</a>
-        <a href="/calendar" class="menu-link">Calendar</a>
-        <a href="/shifts" class="menu-link">Get Shift Covered</a>
+        ${SPECIALS_ENABLED && !fillIn ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
+        ${canPost ? '<a href="/social/new" class="menu-link">Make a Social Post</a>' : '<p class="subtitle">You can post on the day of a shift you’ve picked up. Sign in again that day.</p>'}
+        ${fillIn ? '' : '<a href="/calendar" class="menu-link">Calendar</a>'}
+        ${fillIn ? '' : '<a href="/shifts" class="menu-link">Get Shift Covered</a>'}
         ${POS_ENABLED && perms.inventory ? '<a href="/inventory/new" class="menu-link">Upload Inventory</a>' : ''}
-        ${LEDGER_ENABLED ? '<a href="/drinks/new" class="menu-link">Add a Drink Recipe</a>' : ''}
+        ${LEDGER_ENABLED && !fillIn ? '<a href="/drinks/new" class="menu-link">Add a Drink Recipe</a>' : ''}
         ${LEDGER_ENABLED && perms.inventory ? '<a href="/stock" class="menu-link">Stock &amp; Inventory</a>' : ''}
         ${LEDGER_ENABLED && perms.audit ? '<a href="/stock/count" class="menu-link">Count / Audit</a>' : ''}
         ${perms.bartenders ? '<a href="/admin/bartenders" class="menu-link">Add/Delete Bartenders</a>' : ''}
@@ -1137,7 +1158,7 @@ app.post('/specials/new', requireBartenderAuth, requireCurrentConsent, async (re
 });
 
 // --- GET /social/new — bartender posts photo(s) to Facebook + Instagram ---
-app.get('/social/new', requireBartenderAuth, requireCurrentConsent, (req, res) => {
+app.get('/social/new', requireBartenderAuth, requireCurrentConsent, requireShiftDayIfFillIn, (req, res) => {
   res.send(`
     <!DOCTYPE html>
     <html>
@@ -1228,7 +1249,7 @@ setInterval(() => {
 }, 10 * 60 * 1000).unref();
 
 // --- POST /social/new — upload the photo, post it, then clean up the file ---
-app.post('/social/new', requireBartenderAuth, requireCurrentConsent, socialUploadMiddleware, async (req, res) => {
+app.post('/social/new', requireBartenderAuth, requireCurrentConsent, requireShiftDayIfFillIn, socialUploadMiddleware, async (req, res) => {
   const caption = (req.body.caption || '').trim();
   const files = [...((req.files && req.files.photos) || []), ...((req.files && req.files.photo) || [])];
   const igCopies = [];
@@ -1952,7 +1973,7 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
       return `
         <li class="bartender-row">
           <div>
-            <strong>${b.name}</strong>${b.fillIn ? ' <span class="subtitle">(Fill-in)</span>' : ''}${isManager ? ` <span class="subtitle">(Manager: ${grantedLabels.join(', ')})</span>` : ''}
+            <strong>${b.name}</strong>${b.fillIn ? ' <span class="subtitle">(Fill-in: social posts only)</span>' : ''}${isManager ? ` <span class="subtitle">(Manager: ${grantedLabels.join(', ')})</span>` : ''}
             <div class="subtitle">${b.phone}</div>
             <details class="rename-bartender">
               <summary class="subtitle" style="cursor: pointer; margin: 4px 0 0;">Edit name</summary>
@@ -2026,7 +2047,7 @@ app.get('/admin/bartenders', requireManagerPermission('bartenders'), (req, res) 
 
           <label class="permission-checkbox">
             <input type="checkbox" name="fillIn" value="1" />
-            Fill-in only — not on the weekly schedule; texted when a shift goes unclaimed for ${COVERAGE_ESCALATE_AFTER_HOURS} hours
+            Fill-in only — not on the weekly schedule; texted when a shift goes unclaimed for ${COVERAGE_ESCALATE_AFTER_HOURS} hours; social posts only
           </label>
 
           ${managerToggleButtonHtml(false)}
@@ -2913,13 +2934,19 @@ app.post('/sms/incoming', verifyTwilioRequest, async (req, res) => {
   res.send('<Response></Response>');
 });
 
+// A fill-in's sign-in link goes as its own text, so that if a carrier blocks
+// the link, the shift confirmation still arrives.
+function fillInSignInText(url) {
+  return `On the day of your shift, sign in to make a social post: ${url} (use your phone number and passcode).`;
+}
+
 // Makes a claimed coverage request final: records who's covering this one
 // specific date (without touching the recurring weekly schedule — the
 // regular person is still on the roster for every other future occurrence
 // of this weekday), removes the request, and texts everyone involved.
 // autoApproved = the claim itself settled it (no owner step); owners then
 // get a heads-up instead of an approval request.
-async function finalizeCoverage(request, { autoApproved }) {
+async function finalizeCoverage(request, { autoApproved, signInUrl }) {
   if (request.date) {
     for (const slot of slotsCoveredBy(request.shiftType)) {
       db.setScheduleOverride(request.date, slot, request.claimedByBartenderId);
@@ -2954,6 +2981,9 @@ async function finalizeCoverage(request, { autoApproved }) {
       request.claimedByPhone,
       `You're confirmed for ${label}, approved by an owner.`
     ));
+    if (db.getBartenders().some((b) => b.id === request.claimedByBartenderId && b.fillIn)) {
+      await attempt(sms.sendShiftText(request.claimedByPhone, fillInSignInText(signInUrl)));
+    }
   }
 }
 
@@ -2976,6 +3006,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
 
   const bartender = db.findBartenderByPhone(from);
   const owner = db.findOwnerByPhone(from);
+  const signInUrl = `${process.env.RENDER_EXTERNAL_URL || `${req.protocol}://${req.get('host')}`}/login`;
 
   // Owners approve or cancel a weekly order ("YES O12" / "NO O12").
   if (owner && decision) {
@@ -3048,6 +3079,10 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       { ...request, claimedByBartenderId: bartender.id, claimedByName: bartender.name, claimedByPhone: bartender.phone },
       { autoApproved: true }
     );
+    if (bartender.fillIn) {
+      await sms.sendShiftText(from, fillInSignInText(signInUrl))
+        .catch((err) => console.error('Could not text the sign-in link:', err.message));
+    }
 
     return res.send(sms.shiftReplyTwiml("Got it. You're confirmed for that shift. It's on the schedule."));
   }
@@ -3060,7 +3095,7 @@ app.post('/sms/shift-incoming', verifyTwilioRequest, async (req, res) => {
       return res.send(sms.shiftReplyTwiml('No matching claimed shift found. Check the number in the text, e.g. YES 3.'));
     }
 
-    await finalizeCoverage(request, { autoApproved: false });
+    await finalizeCoverage(request, { autoApproved: false, signInUrl });
 
     return res.send('<Response></Response>');
   }
