@@ -642,9 +642,11 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
 
 // --- Starting drawer cash, entered each shift for the 9am cash report ---
 const DRAWERS = { day: { label: 'Day' }, night: { label: 'Night' } };
-// The bar day in progress: a night shift past midnight still counts until 9 AM.
+// The bar day in progress: rolls over at 6 AM, after the night drawer is done
+// and before any morning count.
+const DRAWER_DAY_STARTS_HOUR = 6;
 const drawerDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' })
-  .format(new Date(now.getTime() - SHIFT_DAY_ENDS_HOUR * 60 * 60 * 1000));
+  .format(new Date(now.getTime() - DRAWER_DAY_STARTS_HOUR * 60 * 60 * 1000));
 
 function drawerPage(bartender, { saved = false, error = '' } = {}) {
   const date = drawerDay();
