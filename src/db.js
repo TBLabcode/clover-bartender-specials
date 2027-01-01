@@ -271,6 +271,21 @@ function addOwner(owner) {
   return owner;
 }
 
+// Starting drawer cash typed in by bartenders, kept by business day:
+// { 'YYYY-MM-DD': { day: { cents, by, at }, night: { cents, by, at } } }
+function getDrawerStarts(date) {
+  return (readDb().drawerStarts || {})[date] || {};
+}
+function setDrawerStart(date, slot, cents, by) {
+  const data = readDb();
+  const all = data.drawerStarts || {};
+  const cutoff = new Date(Date.now() - 120 * 864e5).toISOString().slice(0, 10);
+  for (const d of Object.keys(all)) if (d < cutoff) delete all[d];
+  all[date] = { ...all[date], [slot]: { cents, by, at: Date.now() } };
+  data.drawerStarts = all;
+  writeDb(data);
+}
+
 function getOwners() {
   return readDb().owners;
 }
@@ -472,6 +487,8 @@ function getLastSocialPostAt() {
 }
 
 module.exports = {
+  getDrawerStarts,
+  setDrawerStart,
   recordSocialPost,
   getLastSocialPostAt,
   saveReceiptBaseline,

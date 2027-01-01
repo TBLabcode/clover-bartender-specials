@@ -27,6 +27,7 @@ const LEDGER_ENABLED = (process.env.INVENTORY_MODE || '').toLowerCase() === 'led
 // Which manager permissions make sense at this venue.
 const permissionAvailable = (key) => (key === 'inventory' ? (POS_ENABLED || LEDGER_ENABLED) : key === 'audit' ? LEDGER_ENABLED : true);
 const sms = require('./src/sms');
+const drawerReport = require('./src/drawer-report').makeDrawerReport();
 const db = require('./src/db');
 const scheduler = require('./src/scheduler');
 const auth = require('./src/auth');
@@ -624,6 +625,7 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
         </p>
         ${SPECIALS_ENABLED && !fillIn ? '<a href="/specials/new" class="menu-link">Pick Daily Specials</a>' : ''}
         ${canPost ? '<a href="/social/new" class="menu-link">Make a Social Post</a>' : '<p class="subtitle">You can post on the day of a shift you’ve picked up. Sign in again that day.</p>'}
+        ${!fillIn && drawerReport.configured() ? '<a href="/drawer" class="menu-link">Starting Cash</a>' : ''}
         ${fillIn ? '' : '<a href="/calendar" class="menu-link">Calendar</a>'}
         ${fillIn ? '' : '<a href="/shifts" class="menu-link">Get Shift Covered</a>'}
         ${POS_ENABLED && perms.inventory ? '<a href="/inventory/new" class="menu-link">Upload Inventory</a>' : ''}
@@ -637,6 +639,75 @@ app.get('/menu', requireBartenderAuth, requireCurrentConsent, (req, res) => {
     </html>
   `);
 });
+
+// --- Starting drawer cash, entered each shift for the 9am cash report ---
+const DRAWERS = { day: { label: 'Day' }, night: { label: 'Night' } };
+// The bar day in progress: a night shift past midnight still counts until 9 AM.
+const drawerDay = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' })
+  .format(new Date(now.getTime() - SHIFT_DAY_ENDS_HOUR * 60 * 60 * 1000));
+
+function drawerPage(bartender, { saved = false, error = '' } = {}) {
+  const date = drawerDay();
+  const starts = db.getDrawerStarts(date);
+  const field = ([slot, d]) => {
+    const s = starts[slot];
+    return `<label for="${slot}">${d.label} drawer starting cash, $</label>
+      <input type="number" id="${slot}" name="${slot}" min="0" max="10000" step="0.01" inputmode="decimal" />
+      <p class="subtitle">${s ? `Entered: $${(s.cents / 100).toFixed(2)} by ${escapeHtml(s.by)}` : 'Not entered yet'}</p>`;
+  };
+  const nice = new Date(`${date}T12:00:00Z`).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric' });
+  return `<!DOCTYPE html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Starting cash</title><link rel="stylesheet" href="/style.css" /></head><body><div class="card">
+    <h1>Starting cash</h1>
+    <p class="subtitle">Count your drawer and enter what you start with. ${nice} · Signed in as ${escapeHtml(bartender.name)} · <a href="/menu">Menu</a></p>
+    ${saved ? '<p class="subtitle" role="status"><strong>Saved.</strong></p>' : ''}
+    ${error ? `<div class="error-banner" role="alert">${escapeHtml(error)}</div>` : ''}
+    <form method="POST" action="/drawer">${Object.entries(DRAWERS).map(field).join('')}<button type="submit">Save</button></form>
+    </div></body></html>`;
+}
+
+app.get('/drawer', requireBartenderAuth, requireCurrentConsent, (req, res) => {
+  if (!drawerReport.configured()) return res.redirect('/menu');
+  res.set('Cache-Control', 'no-store').send(drawerPage(req.bartender, { saved: !!req.query.saved }));
+});
+
+app.post('/drawer', requireBartenderAuth, requireCurrentConsent, (req, res) => {
+  if (!drawerReport.configured()) return res.redirect('/menu');
+  const entered = [];
+  for (const slot of Object.keys(DRAWERS)) {
+    const text = String((req.body && req.body[slot]) || '').trim();
+    if (!text) continue;
+    const amount = Number(text);
+    if (!Number.isFinite(amount) || amount < 0 || amount > 10000) {
+      return res.status(400).send(drawerPage(req.bartender, { error: 'Enter the starting cash as a dollar amount.' }));
+    }
+    entered.push([slot, Math.round(amount * 100)]);
+  }
+  if (!entered.length) return res.status(400).send(drawerPage(req.bartender, { error: 'Enter your starting cash first.' }));
+  for (const [slot, cents] of entered) db.setDrawerStart(drawerDay(), slot, cents, req.bartender.name);
+  res.redirect(303, '/drawer?saved=1');
+});
+
+// Every morning at 9: yesterday's day and night drawers, texted to the owners.
+async function sendDrawerReport() {
+  let text;
+  try {
+    text = await drawerReport.build({ startsFor: db.getDrawerStarts });
+  } catch (err) {
+    console.error('[drawer-report]', err.message);
+    text = "Cash report: couldn't read Toast this morning. Check the drawer history in Toast.";
+  }
+  await sms.notifyOwnersShift(text);
+}
+
+function startDrawerReport() {
+  if (!drawerReport.configured()) return;
+  const tz = process.env.APP_TIMEZONE || 'America/New_York';
+  require('node-cron').schedule('0 9 * * *', () => {
+    sendDrawerReport().catch((err) => console.error('[drawer-report]', err.message));
+  }, { timezone: tz });
+  console.log(`Cash drawer report is texted daily at 9:00 (${tz}).`);
+}
 
 // --- GET /logout ---
 app.get('/logout', (req, res) => {
@@ -3285,5 +3356,6 @@ app.listen(PORT, () => {
   startIdleChecks();
   startOrderMailbox();
   startToastSales();
+  startDrawerReport();
   startShiftHistory();
 });
