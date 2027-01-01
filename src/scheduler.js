@@ -153,6 +153,14 @@ function expectedDeposit(payments, cashEvents) {
   return drawer - tipsPaidOut;
 }
 
+// The opening drawer count: cash put into the drawer. Says so when nobody
+// entered one, because the expected deposit then reads low.
+function startingCountLine(cashEvents) {
+  const counts = cashEvents.filter((e) => e.type === 'ADJUSTMENT' && (e.amountChange || 0) > 0);
+  if (!counts.length) return 'Starting count: not entered';
+  return `Starting count: ${formatMoney(counts.reduce((sum, e) => sum + e.amountChange, 0))}`;
+}
+
 // --- Daily report job: the last finished 9am-9am business day, texted out ---
 // Gross sales (revenue item prices before discounts and tax — Clover's own
 // definition) and total discounts for a set of orders.
@@ -292,6 +300,8 @@ async function sendDailyReport() {
     ? `Expected deposit: ${formatMoney(expectedDeposit(payments, cashEvents))}`
     : 'Expected deposit: unavailable';
 
+  const startLine = cashEvents ? startingCountLine(cashEvents) : 'Starting count: unavailable';
+
   await sms.notifyReports(
     `Sales report for ${dateLabel}:\n` +
     `Net sales: ${formatMoney(netSales)}\n` +
@@ -303,6 +313,7 @@ async function sendDailyReport() {
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
     payoutsLine +
+    `\n${startLine}` +
     `\n${depositLine}` +
     `\n${giftLine}`
   );
@@ -333,4 +344,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine, expectedDeposit, splitNetSalesByShift, bartendersForBusinessDay };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine, expectedDeposit, startingCountLine, splitNetSalesByShift, bartendersForBusinessDay };
