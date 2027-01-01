@@ -142,6 +142,17 @@ function sumPayouts(cashEvents) {
     .reduce((sum, e) => sum + Math.abs(e.amountChange), 0);
 }
 
+// Clover's "Expected deposit" (Cash deposits screen): everything that moved
+// through the cash drawer (opening count, cash sales and refunds, cash taken
+// out) less the card tips paid out of it.
+function expectedDeposit(payments, cashEvents) {
+  const drawer = cashEvents.reduce((sum, e) => sum + (e.amountChange || 0), 0);
+  const tipsPaidOut = payments
+    .filter((p) => p.result === 'SUCCESS' && ((p.tender && p.tender.labelKey) || '') !== 'com.clover.tender.cash')
+    .reduce((sum, p) => sum + (p.tipAmount || 0), 0);
+  return drawer - tipsPaidOut;
+}
+
 // --- Daily report job: the last finished 9am-9am business day, texted out ---
 // Gross sales (revenue item prices before discounts and tax — Clover's own
 // definition) and total discounts for a set of orders.
@@ -254,8 +265,10 @@ async function sendDailyReport() {
   // doesn't hide the other; a failed one says so instead of a wrong number.
   let cardTipsLine;
   let cashSalesLine;
+  let payments;
   try {
-    const { cardTips, cashSales } = summarizePayments(await clover.getPaymentsBetween(startMs, endMs));
+    payments = await clover.getPaymentsBetween(startMs, endMs);
+    const { cardTips, cashSales } = summarizePayments(payments);
     cardTipsLine = `Credit card tips: ${formatMoney(cardTips)}`;
     cashSalesLine = `Cash collected: ${formatMoney(cashSales)}`;
   } catch (err) {
@@ -265,12 +278,19 @@ async function sendDailyReport() {
   }
 
   let payoutsLine;
+  let cashEvents;
   try {
-    payoutsLine = `Payouts: ${formatMoney(sumPayouts(await clover.getCashEventsBetween(startMs, endMs)))}`;
+    cashEvents = await clover.getCashEventsBetween(startMs, endMs);
+    payoutsLine = `Payouts: ${formatMoney(sumPayouts(cashEvents))}`;
   } catch (err) {
     console.error('Daily report: could not read cash events:', err.message);
     payoutsLine = 'Payouts: unavailable';
   }
+
+  // Needs both reads: a number built from only one of them would be wrong.
+  const depositLine = payments && cashEvents
+    ? `Expected deposit: ${formatMoney(expectedDeposit(payments, cashEvents))}`
+    : 'Expected deposit: unavailable';
 
   await sms.notifyReports(
     `Sales report for ${dateLabel}:\n` +
@@ -283,6 +303,7 @@ async function sendDailyReport() {
     `Total discounts: ${formatMoney(totalDiscounts)}\n` +
     `${cashSalesLine}\n` +
     payoutsLine +
+    `\n${depositLine}` +
     `\n${giftLine}`
   );
 }
@@ -312,4 +333,4 @@ function start() {
   console.log(`Scheduler started (timezone: ${tz})`);
 }
 
-module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine, splitNetSalesByShift, bartendersForBusinessDay };
+module.exports = { start, revertExpiredSpecials, expireStalePendingRequests, sendDailyReport, getReportRange, reportRangeLabel, summarizeOrders, giftCardSales, giftCardLine, expectedDeposit, splitNetSalesByShift, bartendersForBusinessDay };
