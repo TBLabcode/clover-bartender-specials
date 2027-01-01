@@ -1948,6 +1948,8 @@ registerOrderReport(app, {
   nav: ownerNavHtml,
   escapeHtml,
   getOrders: db.getPlacedOrders,
+  saveOrder: db.savePlacedOrder,
+  removeOrder: db.removePlacedOrder,
   store: createOrderStore({ clover, file: path.join(__dirname, 'data', 'order-sales.json') }),
   cfg: require('./src/order-config.json'),
 });

@@ -455,6 +455,16 @@ function getPlacedOrders() {
   return Object.values(readDb().placedOrders);
 }
 
+// For an order recorded by mistake. Refused once any of it has been received.
+function removePlacedOrder(id) {
+  const data = readDb();
+  const o = data.placedOrders[id];
+  if (!o || o.lines.some((l) => l.receivedAt)) return false;
+  delete data.placedOrders[id];
+  writeDb(data);
+  return true;
+}
+
 // Merges a read confirmation email into an order (creating the order if
 // nobody entered it first). The confirmed lines become what the delivery
 // invoice is checked against.
@@ -523,6 +533,7 @@ function markPlacedOrderLinesReceived(refs) {
 
 module.exports = {
   savePlacedOrder,
+  removePlacedOrder,
   getPlacedOrders,
   confirmPlacedOrder,
   flagPlacedOrder,
